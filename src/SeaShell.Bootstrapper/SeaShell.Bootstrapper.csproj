@@ -9,6 +9,10 @@
 		<PackageTags>scripting;seashell;csharp;vb;roslyn;repl;cli;installer</PackageTags>
 		<PackageReadmeFile>README.md</PackageReadmeFile>
 		<IsPackable>true</IsPackable>
+		<!-- Native code ahead of time: most of the startup time was JIT. All four publishes need it:
+		     CI merges them into one directory, where the last copy of a shared dll wins. Only when
+		     publishing for a RID, not when packing the portable tool. -->
+		<PublishReadyToRun Condition="'$(RuntimeIdentifier)' != ''">true</PublishReadyToRun>
 	</PropertyGroup>
 	<ItemGroup>
 		<None Include="..\..\README.md" Pack="true" PackagePath="/" />

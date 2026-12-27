@@ -528,14 +528,37 @@ public sealed class TransportServer : IAsyncDisposable
 /// </summary>
 public static class TransportClient
 {
+	/// <summary>
+	/// Connect to the daemon at <paramref name="address"/>. <paramref name="timeoutMs"/> bounds
+	/// the wait for a daemon that is there but busy; when nothing listens at the address this
+	/// fails at once (<see cref="TimeoutException"/> on Windows, a socket error on Linux).
+	/// <paramref name="awaitServer"/> (Windows): wait out the timeout for one to appear instead.
+	/// </summary>
 	public static async Task<TransportStream> ConnectAsync(
-		string address, int timeoutMs = 5000, CancellationToken ct = default)
+		string address, int timeoutMs = 5000, CancellationToken ct = default, bool awaitServer = false)
 	{
-		if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+		if (OperatingSystem.IsWindows())
+		{
+			ct.ThrowIfCancellationRequested();
+			if (!awaitServer && !PipeExists(address))
+				throw new TimeoutException($"No daemon is listening at {address}");
 			return await ConnectWindowsAsync(address, timeoutMs, ct);
-		else
-			return await ConnectUnixAsync(address, timeoutMs, ct);
+		}
+		return await ConnectUnixAsync(address, timeoutMs, ct);
 	}
+
+	/// <summary>
+	/// Whether the pipe has any server instance. NamedPipeClientStream retries a missing pipe
+	/// until its timeout, the same as a busy one, so every probe for a daemon that isn't
+	/// running took the full timeout. This asks without taking up a connection.
+	/// </summary>
+	private static bool PipeExists(string address) =>
+		WaitNamedPipe(@"\\.\pipe\" + address, 1) || Marshal.GetLastPInvokeError() != ERROR_FILE_NOT_FOUND;
+
+	private const int ERROR_FILE_NOT_FOUND = 2;
+
+	[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "WaitNamedPipeW")]
+	private static extern bool WaitNamedPipe(string name, int timeoutMs);
 
 	private static async Task<TransportStream> ConnectWindowsAsync(
 		string address, int timeoutMs, CancellationToken ct)

@@ -4,6 +4,10 @@
 		<AssemblyName>seashell-elevator</AssemblyName>
 		<ApplicationIcon>..\..\content\icon\seashell-dark.ico</ApplicationIcon>
 		<IsPackable>false</IsPackable>
+		<!-- Native code ahead of time: most of the startup time was JIT. All four publishes need it:
+		     CI merges them into one directory, where the last copy of a shared dll wins. Only when
+		     publishing for a RID, not when packing the portable tool. -->
+		<PublishReadyToRun Condition="'$(RuntimeIdentifier)' != ''">true</PublishReadyToRun>
 	</PropertyGroup>
 	<ItemGroup>
 		<ProjectReference Include="..\SeaShell.Protocol\SeaShell.Protocol.csproj" />

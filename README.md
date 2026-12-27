@@ -228,6 +228,7 @@ SeaShell is inspired by and grateful to [CS-Script](https://github.com/oleg-shil
 - **Service hosting** — `SeaShell.Host` includes service hosting (namespace `SeaShell.ServiceHost`). Runs scripts as system services. Windows Service, systemd, runit, OpenRC, sysvinit — auto-detected. `install` registers and starts the service; optionally the script is reloaded when a package update changes its build.
 - **Embeddable** — `SeaShell.Host` lets you compile and run scripts from your own application, through the installed SeaShell daemon (started on demand). Supports reload and watch mode internally.
 - **VB.NET support** — `.vb` files compile through the same pipeline with VB-native directives (`'sea_nuget`).
+- **Optimized, with line numbers** — Scripts compile as `Release` with embedded debug information, so exceptions report the script's file and line. As in any optimized .NET program, an object that is no longer used can be collected: declare a `Timer` or `FileSystemWatcher` that should live as long as the script with `using var`.
 - **CS-Script compatible** — `//css_inc`, `//css_nuget` directives are recognized. Existing `.cscs` scripts work with zero changes.
 - **Cross-platform** — Named pipes on Windows, Unix domain sockets on Linux. Shebangs supported (`#!/usr/bin/env sea`).
 - **Mixed declarations** — Classes, records, and top-level statements can appear in any order. No more "move your class to the bottom."

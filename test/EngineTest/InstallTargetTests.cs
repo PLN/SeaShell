@@ -55,7 +55,7 @@ public class InstallTargetTests
 
 		var system = new InstallTarget(SeaShellIdentity.LocalSystem, Version, isWindows: true);
 
-		Assert.False(system.Scope.HardKillByNameFallback);
+		Assert.False(system.Scope.EditUserProfilePath);
 		Assert.True(system.Scope.RegisterSystemDaemon);
 	}
 }

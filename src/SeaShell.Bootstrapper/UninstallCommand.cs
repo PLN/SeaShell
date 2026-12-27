@@ -40,6 +40,20 @@ internal sealed class UninstallCommand
 			return 1;
 		}
 
+		if (_options.NotForUninstall is { } unknown)
+		{
+			Console.Error.WriteLine($"seashell: uninstall does not take '{unknown}'. Nothing was removed. Use --help.");
+			return 1;
+		}
+
+		// Without elevation there is no SYSTEM / root install to work on: on Linux the
+		// pass below would take the ambient identity and remove the user's own install.
+		if (!ElevationPolicy.IsSatisfied(_options.SystemMode, Elevation.IsElevatedOrRoot(_target.IsWindows)))
+		{
+			Console.Error.WriteLine($"seashell: {ElevationPolicy.SystemRequiresElevation} Nothing was removed.");
+			return 1;
+		}
+
 		// A running image cannot delete itself on Windows: run from a copy.
 		if (_options.RelocatedFrom == null && SelfRelocation.Needed())
 			return SelfRelocation.Run(_args);

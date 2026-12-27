@@ -20,7 +20,7 @@
 		<ProjectReference Include="..\SeaShell.Script\SeaShell.Script.csproj">
 			<PrivateAssets>all</PrivateAssets>
 		</ProjectReference>
-		<PackageReference Include="MessagePack" Version="3.1.8" PrivateAssets="all" />
+		<PackageReference Include="MessagePack" Version="3.1.13" PrivateAssets="all" />
 		<!-- ServiceHost dependencies (merged from SeaShell.ServiceHost) -->
 		<PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.12" />
 		<PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.12" />

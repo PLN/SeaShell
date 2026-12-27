@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Threading.Tasks;
 using SeaShell;
@@ -110,12 +111,14 @@ internal sealed class InstallationVerifier
 
 	/// <summary>
 	/// Wait for the freshly-started daemon of THIS version to write its pipe
-	/// marker and answer a ping. ~15s budget: marker polling is cheap; a ping
-	/// against a stale pipe (same-version reinstall) fails fast and retries.
+	/// marker and answer a ping. Polling is cheap: a ping against a stale pipe
+	/// (same-version reinstall) fails at once. The budget is for a slow machine.
 	/// </summary>
 	public async Task<bool> DaemonLiveAsync(string label)
 	{
-		for (var i = 0; i < 30; i++)
+		var budget = TimeSpan.FromSeconds(45);
+		var waited = Stopwatch.StartNew();
+		while (waited.Elapsed < budget)
 		{
 			var pipe = MarkerFile.Read(_target.VersionDir, MarkerFile.DaemonPipe);
 			if (!string.IsNullOrEmpty(pipe))
@@ -127,9 +130,9 @@ internal sealed class InstallationVerifier
 					return true;
 				}
 			}
-			await Task.Delay(500);
+			await Task.Delay(100);
 		}
-		Console.Error.WriteLine($"    {label} → FAIL (daemon did not come up within 15s)");
+		Console.Error.WriteLine($"    {label} → FAIL (daemon did not come up within {budget.TotalSeconds:0}s)");
 		return false;
 	}
 

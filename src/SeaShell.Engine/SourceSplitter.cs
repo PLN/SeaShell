@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 
 namespace SeaShell.Engine;
 
@@ -36,38 +38,46 @@ static class SourceSplitter
 		if (!hasTopLevel || !hasTypes)
 			return new List<SyntaxTree> { tree };
 
-		// Collect the text pieces. We preserve usings/externs for both trees.
-		var usings = string.Join("\n", root.Usings.Select(u => u.ToFullString()));
-		var externs = string.Join("\n", root.Externs.Select(e => e.ToFullString()));
-		var preamble = externs + (externs.Length > 0 ? "\n" : "") + usings + (usings.Length > 0 ? "\n" : "");
+		// Each tree gets the whole source with the other kind of member blanked out, so
+		// everything keeps its line and column: compile errors and the line numbers in
+		// stack traces refer to the file as written. Usings stay in both trees.
+		var source = tree.GetText();
+		var statements = members.Where(m => m is GlobalStatementSyntax);
+		var others = members.Where(m => m is not GlobalStatementSyntax);
+		var attributes = root.AttributeLists.Cast<SyntaxNode>().ToList();
 
-		var topLevelLines = new List<string>();
-		var typeLines = new List<string>();
+		// The types get a path of their own (a `file` type needs a file with a unique
+		// path), mapped back to the script's
+		var typesSource = $"#line 1 \"{path}\"\n" + Blank(source, statements.Concat(attributes));
+		if (path.Contains('"')) typesSource = typesSource[(typesSource.IndexOf('\n') + 1)..];
 
-		foreach (var member in members)
+		return new List<SyntaxTree>
 		{
-			if (member is GlobalStatementSyntax)
-				topLevelLines.Add(member.ToFullString());
-			else
-				typeLines.Add(member.ToFullString());
-		}
+			// Types first, so they are available to the top-level code
+			CSharpSyntaxTree.ParseText(typesSource, opts, path + ".types", Encoding.UTF8),
+			// Top-level statements last (this becomes the entry point)
+			CSharpSyntaxTree.ParseText(Blank(source, others.Concat(attributes)), opts, path, Encoding.UTF8),
+		};
+	}
 
-		var result = new List<SyntaxTree>();
-
-		// Types tree (classes, records, enums, etc.) — goes first so it's available to top-level code
-		if (typeLines.Count > 0)
+	/// <summary>
+	/// The source with the given nodes overwritten by spaces. Line breaks stay, and so do
+	/// preprocessor directives: an <c>#if</c> before a member may end inside it.
+	/// </summary>
+	private static string Blank(SourceText source, IEnumerable<SyntaxNode> nodes)
+	{
+		var text = source.ToString().ToCharArray();
+		foreach (var node in nodes)
 		{
-			var typeSource = preamble + string.Join("", typeLines);
-			result.Add(CSharpSyntaxTree.ParseText(typeSource, opts, path: path + ".types"));
+			var keep = node.DescendantTrivia().Where(t => t.IsDirective).Select(t => t.FullSpan).ToList();
+			for (var i = node.SpanStart; i < node.Span.End; i++)
+			{
+				if (keep.Count > 0 && keep.Find(k => k.Contains(i)) is { IsEmpty: false } directive)
+					i = directive.End - 1;
+				else if (text[i] is not ('\r' or '\n' or '\u0085' or '\u2028' or '\u2029'))
+					text[i] = ' ';
+			}
 		}
-
-		// Top-level statements tree — goes last (this becomes the entry point)
-		if (topLevelLines.Count > 0)
-		{
-			var topSource = preamble + string.Join("", topLevelLines);
-			result.Add(CSharpSyntaxTree.ParseText(topSource, opts, path: path));
-		}
-
-		return result;
+		return new string(text);
 	}
 }

@@ -37,7 +37,7 @@ static class ScriptRunner
 			: msg => Console.Error.WriteLine($"sea: {msg}");
 #pragma warning restore CA1416
 		Action<string>? verboseLog = verbose ? log : null;
-		var invoker = new ScriptInvoker(log, verboseLog);
+		var invoker = new ScriptInvoker(log, verboseLog) { IsConsoleEphemeral = isConsoleEphemeral };
 		var result = await invoker.RunAsync(
 			scriptPath, scriptArgs, daemonAddress,
 			OutputMode.Inherit, windowMode: windowMode, ct: cts.Token);

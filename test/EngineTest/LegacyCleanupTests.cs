@@ -40,6 +40,63 @@ public class LegacyCleanupTests : IDisposable
 		Assert.False(File.Exists(Path.Combine(_dataDir, "seashell.json")));
 	}
 
+	// %ProgramData%\seashell: the pre-0.5.0 machine-wide install shared it with the
+	// platform include directory, which an elevated install used to delete with it.
+	[Fact]
+	public void SweepCommonInstall_KeepsIncludeDirAndAnythingUnknown()
+	{
+		foreach (var name in new[] { "bin", "daemon", "inc", "mine" })
+		{
+			Directory.CreateDirectory(Path.Combine(_dataDir, name));
+			File.WriteAllText(Path.Combine(_dataDir, name, "file.cs"), "x");
+		}
+		File.WriteAllText(Path.Combine(_dataDir, "seashell.json"), "{}");
+
+		SeaShell.Installer.LegacyCleanup.SweepCommonInstall(_dataDir);
+
+		Assert.Equal(new[] { "inc", "mine" },
+			Directory.GetFileSystemEntries(_dataDir).Select(p => Path.GetFileName(p)!).Order());
+		Assert.True(File.Exists(Path.Combine(_dataDir, "inc", "file.cs")));
+	}
+
+	[Fact]
+	public void SweepCommonInstall_RemovesTheDirectoryWhenNothingElseIsInIt()
+	{
+		Directory.CreateDirectory(Path.Combine(_dataDir, "bin"));
+		File.WriteAllText(Path.Combine(_dataDir, "bin", "sea.exe"), "");
+
+		SeaShell.Installer.LegacyCleanup.SweepCommonInstall(_dataDir);
+
+		Assert.False(Directory.Exists(_dataDir));
+	}
+
+	[Fact]
+	public void SweepCommonInstall_WithoutAnOldInstall_LeavesDirectoriesThatShareItsNames()
+	{
+		foreach (var name in new[] { "bin", "cache", "bin.remove-backup" })
+			Directory.CreateDirectory(Path.Combine(_dataDir, name));
+
+		SeaShell.Installer.LegacyCleanup.SweepCommonInstall(_dataDir);
+
+		Assert.Equal(3, Directory.GetDirectories(_dataDir).Length);
+	}
+
+	// A junction to a shared folder: nothing behind it is the installer's
+	[Fact]
+	public void SweepCommonInstall_RedirectedRoot_IsLeftAlone()
+	{
+		var shared = Path.Combine(_dataDir, "shared");
+		Directory.CreateDirectory(Path.Combine(shared, "bin"));
+		File.WriteAllText(Path.Combine(shared, "seashell.json"), "{}");
+		var root = Path.Combine(_dataDir, "root");
+		SeaShell.JunctionHelper.CreateOrUpdate(root, shared);
+
+		SeaShell.Installer.LegacyCleanup.SweepCommonInstall(root);
+
+		Assert.True(Directory.Exists(Path.Combine(root, "bin")));
+		Assert.True(File.Exists(Path.Combine(shared, "seashell.json")));
+	}
+
 	[Fact]
 	public void Sweep_LeavesVersionDirsUntouched()
 	{

@@ -1,5 +1,4 @@
 using System;
-using System.Diagnostics;
 using System.IO;
 using System.Threading.Tasks;
 using SeaShell;
@@ -58,7 +57,7 @@ internal sealed class OldVersionCleaner
 			if (action == VersionCleanupAction.StopThenRemove)
 				await DaemonIpc.StopAsync(pipe!);
 			else if (action == VersionCleanupAction.KillStaleThenRemove)
-				KillStaleDaemon(dir);
+				InstalledProcesses.Kill(dir, InstalledProcesses.Daemon); // it ignored IPC
 
 			// Step c: remove scheduled tasks registered for this version.
 			if (_target.IsWindows)
@@ -111,15 +110,5 @@ internal sealed class OldVersionCleaner
 		return ping.ActiveScripts > 0
 			? new DaemonProbe(DaemonProbeState.Busy, ping.ActiveScripts)
 			: new DaemonProbe(DaemonProbeState.Idle, 0);
-	}
-
-	// Kill by pid marker: the daemon ignored IPC, so only a hard kill is left.
-	private static void KillStaleDaemon(string versionDir)
-	{
-		var pidStr = MarkerFile.Read(versionDir, MarkerFile.DaemonPid);
-		if (pidStr != null && int.TryParse(pidStr, out var pid))
-		{
-			try { Process.GetProcessById(pid).Kill(); } catch { }
-		}
 	}
 }

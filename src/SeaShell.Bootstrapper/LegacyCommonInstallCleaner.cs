@@ -8,7 +8,8 @@ namespace SeaShell.Bootstrapper;
 /// Remove leftover pre-0.5.0 common-install state: C:\ProgramData\seashell on
 /// Windows, /etc/profile.d/seashell.sh on Linux. PATH entries are scrubbed
 /// from user scope always; from machine scope only when elevated. The on-disk
-/// directory/file is removed only when we can — otherwise just log.
+/// files are removed only when we can — otherwise just log. Anything else in that
+/// directory stays: its <c>inc</c> is the platform include directory.
 /// </summary>
 internal static class LegacyCommonInstallCleaner
 {
@@ -24,22 +25,13 @@ internal static class LegacyCommonInstallCleaner
 			if (Elevation.IsElevated(true))
 			{
 				PathEnvironment.StripMachineEntriesWhere(LegacyInstallPaths.IsUnderProgramDataSeashell);
-				if (Directory.Exists(legacyDir))
-				{
-					try
-					{
-						Directory.Delete(legacyDir, recursive: true);
-						Console.WriteLine($"  Removed legacy installation: {legacyDir}");
-					}
-					catch (Exception ex)
-					{
-						Console.WriteLine($"  Warning: could not remove {legacyDir}: {ex.Message}");
-					}
-				}
+				if (LegacyCleanup.IsCommonInstall(legacyDir))
+					InstalledProcesses.Kill(legacyDir, InstalledProcesses.Daemon, InstalledProcesses.Elevator);
+				LegacyCleanup.SweepCommonInstall(legacyDir, msg => Console.WriteLine($"  {legacyDir}: {msg}"));
 			}
-			else if (Directory.Exists(legacyDir))
+			else if (LegacyCleanup.IsCommonInstall(legacyDir))
 			{
-				Console.WriteLine($"  NOTE: {legacyDir} still exists; re-run elevated to remove.");
+				Console.WriteLine($"  NOTE: {legacyDir} still holds a pre-0.5.0 installation; re-run elevated to remove it.");
 			}
 		}
 		else

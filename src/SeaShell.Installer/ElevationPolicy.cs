@@ -8,6 +8,9 @@ namespace SeaShell.Installer;
 /// </summary>
 public static class ElevationPolicy
 {
+	/// <summary>What a refused pass prints.</summary>
+	public const string SystemRequiresElevation = "--system requires elevation (gsudo on Windows, sudo on Linux).";
+
 	/// <summary>
 	/// True when the pass may run. Note this is keyed on the <c>--system</c>
 	/// request, not on the target: the SYSTEM pass of <c>install --all</c> is

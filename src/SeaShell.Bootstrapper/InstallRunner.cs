@@ -49,7 +49,7 @@ internal sealed class InstallRunner
 	{
 		if (!ElevationPolicy.IsSatisfied(_options.SystemMode, Elevation.IsElevatedOrRoot(_target.IsWindows)))
 		{
-			Console.Error.WriteLine("  ERROR: --system requires elevation (gsudo on Windows, sudo on Linux).");
+			Console.Error.WriteLine($"  ERROR: {ElevationPolicy.SystemRequiresElevation}");
 			return InstallOutcome.Failed;
 		}
 

@@ -59,7 +59,7 @@ public sealed class ElevatorWorker
 	private async Task ConnectAndServeAsync(string daemonAddress, CancellationToken ct)
 	{
 		_log.Debug("Connecting to daemon...");
-		await using var conn = await TransportClient.ConnectAsync(daemonAddress, timeoutMs: 5000, ct);
+		await using var conn = await TransportClient.ConnectAsync(daemonAddress, timeoutMs: 5000, ct, awaitServer: true);
 
 		var version = typeof(ElevatorWorker).Assembly.GetName().Version?.ToString(4) ?? "0.0.0";
 		await conn.Channel.SendAsync(new ElevatorHello(_isElevated, version), ct);

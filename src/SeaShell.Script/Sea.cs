@@ -275,7 +275,7 @@ public static class Sea
 			try
 			{
 				var pipe = CreateServerPipe(pipeName);
-				pipe.WaitForConnection();
+				WaitForLauncher(pipe);
 				_channel = new MessageChannel(pipe);
 
 				// Receive ScriptInit (first message, blocks until CLI sends it)
@@ -309,6 +309,20 @@ public static class Sea
 		//    are not inherited, so we must relay through the pipe to the CLI.
 		if (cliPid > 0 && _channel != null)
 			SeaConsole.EnableRelay(_channel);
+	}
+
+	// The launcher connects as soon as the pipe is there, and gives up after 5 s (10 s for
+	// an elevated script). A script that gets here later runs without it instead of
+	// waiting for a launcher that no longer comes, and that waits for the script to exit.
+	private static void WaitForLauncher(NamedPipeServerStream pipe)
+	{
+		using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+		try { pipe.WaitForConnectionAsync(timeout.Token).GetAwaiter().GetResult(); }
+		catch
+		{
+			pipe.Dispose();
+			throw;
+		}
 	}
 
 	// ── Receive loop ────────────────────────────────────────────────────

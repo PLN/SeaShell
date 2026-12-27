@@ -10,8 +10,8 @@ namespace SeaShell.Bootstrapper;
 
 /// <summary>
 /// Take down everything that could hold handles or keep running against the
-/// target, in escalating order: polite IPC stop, Task Scheduler end, kill by
-/// pid marker, kill by process name. Every step is scoped to the install
+/// target, in escalating order: polite IPC stop, Task Scheduler end, kill of
+/// what still runs from the target's directory. Every step is scoped to the install
 /// TARGET — an elevated SYSTEM pass must never end or kill the invoking
 /// admin's daemons, and vice versa.
 /// </summary>
@@ -46,51 +46,20 @@ internal static class InstanceStopper
 			}
 		}
 
-		// 3. Kill by pid markers — daemons/elevators of the target whose task is
-		//    gone and who ignore IPC. The markers live in the target's version
-		//    dirs and are readable (and the processes killable) by an elevated
-		//    installer even when the target is SYSTEM.
-		foreach (var (_, dir) in VersionDiscovery.EnumerateVersions(target.DataDir))
-		{
-			foreach (var marker in new[] { MarkerFile.DaemonPid, MarkerFile.ElevatorPid })
-			{
-				var pidStr = MarkerFile.Read(dir, marker);
-				if (pidStr == null || !int.TryParse(pidStr, out var pid)) continue;
-				try
-				{
-					using var proc = Process.GetProcessById(pid);
-					if (proc.ProcessName.StartsWith("seashell-", StringComparison.OrdinalIgnoreCase))
-						proc.Kill();
-				}
-				catch { } // already gone, or pid reused by something else
-			}
-		}
+		// A daemon acknowledges the stop request first and then winds down: it cleans up
+		// its socket and flushes its log. Give it that time before step 3.
+		var asked = Stopwatch.StartNew();
+		while (asked.Elapsed < TimeSpan.FromSeconds(3)
+			&& InstalledProcesses.Find(target.DataDir, InstalledProcesses.Daemon, InstalledProcesses.Elevator).Any())
+			await Task.Delay(100);
 
-		// 4. Hard kill by process name — absolute fallback for hung daemons that
-		//    ignore IPC and left no usable markers. Only for the ambient identity:
-		//    name-based killing can't distinguish owners, and an elevated --system
-		//    install must not take down the admin's own user daemons.
-		if (target.Scope.HardKillByNameFallback)
-		{
-			if (target.IsWindows)
-			{
-				try
-				{
-					foreach (var p in Process.GetProcessesByName("seashell-daemon"))
-						try { p.Kill(); } catch { }
-					foreach (var p in Process.GetProcessesByName("seashell-elevator"))
-						try { p.Kill(); } catch { }
-				}
-				catch { }
-			}
-			else
-			{
-				try { EnvironmentProbe.RunProcess("pkill", "-f seashell-daemon"); } catch { }
-				try { EnvironmentProbe.RunProcess("pkill", "-f seashell-elevator"); } catch { }
-			}
-		}
+		// 3. Kill what is left of the target's own daemons and elevators: hung ones
+		//    that ignore IPC, or whose task is gone. Only processes that run from the
+		//    target's data directory: other accounts have daemons of the same name.
+		foreach (var process in InstalledProcesses.Kill(target.DataDir, InstalledProcesses.Daemon, InstalledProcesses.Elevator))
+			Console.WriteLine($"  Ended {process}: it did not stop when asked");
 
-		// 5. Brief pause so Windows releases file locks before cleanup.
+		// 4. Brief pause so Windows releases file locks before cleanup.
 		await Task.Delay(500);
 	}
 }

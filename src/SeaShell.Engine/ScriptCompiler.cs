@@ -4,7 +4,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Emit;
 using Microsoft.CodeAnalysis.CSharp;
 using Serilog;
 using VB = Microsoft.CodeAnalysis.VisualBasic;
@@ -80,7 +82,7 @@ public sealed class ScriptCompiler
 		public string? DepsJsonPath { get; init; }
 		public string? ManifestPath { get; init; }
 		public string? Error { get; init; }
-		/// <summary>Path to SeaShell.Script.dll for DOTNET_STARTUP_HOOKS (binaries without SeaShell ref).</summary>
+		/// <summary>Path to SeaShell.Script.dll for DOTNET_STARTUP_HOOKS (VB scripts, binaries without SeaShell ref).</summary>
 		public string? StartupHookPath { get; init; }
 		/// <summary>When true, run the AssemblyPath directly instead of via dotnet exec (Tier 2/3 .exe).</summary>
 		public bool DirectExe { get; init; }
@@ -288,6 +290,7 @@ public sealed class ScriptCompiler
 				RuntimeConfigPath = runtimeConfigPath,
 				DepsJsonPath = ArtifactWriter.FindDepsJson(outputDir, scriptName),
 				ManifestPath = ArtifactWriter.FindManifest(outputDir, scriptName),
+				StartupHookPath = StartupHook(language, outputDir),
 			};
 		}
 
@@ -307,7 +310,7 @@ public sealed class ScriptCompiler
 
 			foreach (var (path, source) in resolved.Sources)
 			{
-				var tree = CSharpSyntaxTree.ParseText(source, parseOpts, path: path);
+				var tree = CSharpSyntaxTree.ParseText(source, parseOpts, path, Encoding.UTF8);
 				var split = SourceSplitter.SplitTopLevelAndTypes(tree, parseOpts, path);
 				trees.AddRange(split);
 			}
@@ -335,7 +338,7 @@ public sealed class ScriptCompiler
 					internal static void Init() => Sea.EnsureInitialized();
 				}
 				""";
-			trees.Add(CSharpSyntaxTree.ParseText(metaSource, parseOpts, path: "_SeaShellMeta.cs"));
+			trees.Add(CSharpSyntaxTree.ParseText(metaSource, parseOpts, "_SeaShellMeta.cs", Encoding.UTF8));
 		}
 		else // VisualBasic
 		{
@@ -343,20 +346,15 @@ public sealed class ScriptCompiler
 				.WithLanguageVersion(Microsoft.CodeAnalysis.VisualBasic.LanguageVersion.Latest);
 
 			foreach (var (path, source) in resolved.Sources)
-				trees.Add(VB.VisualBasicSyntaxTree.ParseText(source, parseOpts, path: path));
+				trees.Add(VB.VisualBasicSyntaxTree.ParseText(source, parseOpts, path, Encoding.UTF8));
 
-			// AssemblyDescription for Mother.cs compat + boot initializer
+			// AssemblyDescription for Mother.cs compat. No boot initializer as in C#: VB
+			// ignores <ModuleInitializer>. A startup hook does it (see StartupHook below).
 			var escapedPath = scriptPath.Replace("\"", "\"\"");
 			var metaSource = $"""
 				<Assembly: System.Reflection.AssemblyDescription("{escapedPath}")>
-				Friend Module _SeaShellBoot
-					<System.Runtime.CompilerServices.ModuleInitializer>
-					Friend Sub Init()
-						Sea.EnsureInitialized()
-					End Sub
-				End Module
 				""";
-			trees.Add(VB.VisualBasicSyntaxTree.ParseText(metaSource, parseOpts, path: "_SeaShellMeta.vb"));
+			trees.Add(VB.VisualBasicSyntaxTree.ParseText(metaSource, parseOpts, "_SeaShellMeta.vb", Encoding.UTF8));
 		}
 
 		// ── Collect metadata references ─────────────────────────────────
@@ -376,7 +374,7 @@ public sealed class ScriptCompiler
 					OutputKind.ConsoleApplication,
 					allowUnsafe: true,
 					nullableContextOptions: NullableContextOptions.Enable,
-					optimizationLevel: OptimizationLevel.Debug));
+					optimizationLevel: OptimizationLevel.Release));
 		}
 		else
 		{
@@ -399,14 +397,15 @@ public sealed class ScriptCompiler
 					},
 					optionStrict: VB.OptionStrict.Off,
 					optionInfer: true,
-					optimizationLevel: OptimizationLevel.Debug));
+					optimizationLevel: OptimizationLevel.Release));
 		}
 
 		_log.Debug("Compiling {AssemblyName} ({Trees} syntax trees, {Refs} references)",
 			assemblyName, trees.Count, refs.Count);
 
 		using var ms = new MemoryStream();
-		var emitResult = compilation.Emit(ms);
+		// The embedded PDB gives exceptions the script's file and line numbers
+		var emitResult = compilation.Emit(ms, options: new EmitOptions(debugInformationFormat: DebugInformationFormat.Embedded));
 
 		if (!emitResult.Success)
 		{
@@ -486,8 +485,16 @@ public sealed class ScriptCompiler
 			RuntimeConfigPath = runtimeConfigPath,
 			DepsJsonPath = depsPath,
 			ManifestPath = manifestPath,
+			StartupHookPath = StartupHook(language, outputDir),
 		};
 	}
+
+	/// <summary>
+	/// What initializes <c>Sea</c> before the script's own code: C# scripts do it themselves
+	/// (module initializer), VB scripts need SeaShell.Script.dll as a startup hook.
+	/// </summary>
+	private static string? StartupHook(ScriptLanguage language, string outputDir) =>
+		language == ScriptLanguage.VisualBasic ? Path.Combine(outputDir, "SeaShell.Script.dll") : null;
 
 	/// <summary>
 	/// Copy <paramref name="source"/> into <paramref name="outputDir"/> under its bare

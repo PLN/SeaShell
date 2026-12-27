@@ -5,8 +5,7 @@ namespace EngineTest;
 
 /// <summary>
 /// The user-profile vs SYSTEM step matrix. A SYSTEM pass must never write the
-/// invoking administrator's HKCU (PATH, file associations) nor kill the
-/// invoking administrator's daemons.
+/// invoking administrator's HKCU (PATH, file associations).
 /// </summary>
 public class InstallScopeTests
 {
@@ -23,7 +22,6 @@ public class InstallScopeTests
 		Assert.True(UserOnWindows.CleanLegacyCommonInstall);
 		Assert.True(UserOnWindows.RefreshScheduledTaskPaths);
 		Assert.True(UserOnWindows.RegisterUserTasks);
-		Assert.True(UserOnWindows.HardKillByNameFallback);
 		Assert.True(UserOnWindows.SuggestBootstrapperRemoval);
 
 		Assert.False(UserOnWindows.RegisterSystemDaemon);
@@ -39,7 +37,6 @@ public class InstallScopeTests
 		Assert.False(SystemOnWindows.CleanLegacyCommonInstall);
 		Assert.False(SystemOnWindows.RefreshScheduledTaskPaths);
 		Assert.False(SystemOnWindows.RegisterUserTasks);
-		Assert.False(SystemOnWindows.HardKillByNameFallback);
 		Assert.False(SystemOnWindows.SuggestBootstrapperRemoval);
 
 		Assert.True(SystemOnWindows.RegisterSystemDaemon);
@@ -55,6 +52,5 @@ public class InstallScopeTests
 
 		Assert.True(UserOnLinux.EditUserProfilePath);      // the ~/.local/bin symlink
 		Assert.True(UserOnLinux.RefreshScheduledTaskPaths); // crontab
-		Assert.True(UserOnLinux.HardKillByNameFallback);
 	}
 }

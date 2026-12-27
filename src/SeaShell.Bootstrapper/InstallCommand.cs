@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Threading.Tasks;
 using SeaShell;
@@ -219,7 +220,9 @@ internal sealed class InstallCommand
 	// proving daemon up + elevator up + handshake complete.
 	private static async Task<bool> VerifyElevatorRegisteredAsync(InstallTarget target)
 	{
-		for (var i = 0; i < 30; i++)
+		var budget = TimeSpan.FromSeconds(30);
+		var waited = Stopwatch.StartNew();
+		while (waited.Elapsed < budget)
 		{
 			var pipe = MarkerFile.Read(target.VersionDir, MarkerFile.DaemonPipe);
 			if (!string.IsNullOrEmpty(pipe))
@@ -231,9 +234,9 @@ internal sealed class InstallCommand
 					return true;
 				}
 			}
-			await Task.Delay(500);
+			await Task.Delay(100);
 		}
-		Console.WriteLine("    elevator → WARNING (did not register with the daemon within 15s)");
+		Console.WriteLine($"    elevator → WARNING (did not register with the daemon within {budget.TotalSeconds:0}s)");
 		return false;
 	}
 

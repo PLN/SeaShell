@@ -40,13 +40,6 @@ public sealed record InstallScope(bool IsWindows, bool IsSystemTarget)
 	/// <summary>Register the logon daemon (and, when elevated, elevator) tasks.</summary>
 	public bool RegisterUserTasks => IsWindows && !IsSystemTarget;
 
-	/// <summary>
-	/// Last-resort kill by process name. Name-based killing cannot tell owners
-	/// apart, so an elevated SYSTEM pass must never do it — that would take
-	/// down the invoking admin's own daemons.
-	/// </summary>
-	public bool HardKillByNameFallback => !IsSystemTarget;
-
 	/// <summary>Print the "also remove the dotnet tool" hint.</summary>
 	public bool SuggestBootstrapperRemoval => !IsSystemTarget;
 }

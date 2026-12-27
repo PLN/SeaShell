@@ -223,11 +223,24 @@ jobs:
             $exe = if ($rid -eq 'win-x64') { '.exe' } else { '' }
             $archive = New-Object System.IO.Compression.ZipArchive($asm.GetManifestResourceStream($name))
             $entries = $archive.Entries | ForEach-Object { $_.FullName }
-            $archive.Dispose()
             foreach ($e in @("seashell$exe", 'seashell.dll', "sea$exe")) {
               if ($entries -contains $e) { Write-Host "  OK: $rid.zip/$e" }
               else { Write-Host "  MISSING: $rid.zip/$e" -ForegroundColor Red; $failed = $true }
             }
+            # Everything on the startup path must be precompiled (ReadyToRun header
+            # signature 'RTR'). The publishes are merged into one directory, so one
+            # that is not replaces the others' shared dlls with JIT-only copies.
+            $gui = if ($rid -eq 'win-x64') { @('seaw.dll') } else { @() }
+            foreach ($e in @($gui) + @('sea.dll', 'seashell.dll', 'seashell-daemon.dll', 'seashell-elevator.dll', 'MessagePack.dll',
+                'SeaShell.Common.dll', 'SeaShell.Engine.dll', 'SeaShell.Installer.dll', 'SeaShell.Invoker.dll', 'SeaShell.Protocol.dll', 'SeaShell.Script.dll')) {
+              $entry = $archive.GetEntry($e)
+              if (-not $entry) { Write-Host "  MISSING: $rid.zip/$e" -ForegroundColor Red; $failed = $true; continue }
+              $reader = New-Object System.IO.StreamReader($entry.Open(), [System.Text.Encoding]::GetEncoding(28591), $false)
+              if ($reader.ReadToEnd().Contains("RTR`0")) { Write-Host "  OK: $rid.zip/$e is precompiled" }
+              else { Write-Host "  NOT PRECOMPILED: $rid.zip/$e" -ForegroundColor Red; $failed = $true }
+              $reader.Dispose()
+            }
+            $archive.Dispose()
           }
 
           Write-Host "`n=== SeaShell.Host ==="
@@ -793,6 +806,12 @@ jobs:
 
       - name: "Test: hello.cs"
         run: sea test/hello.cs
+
+      - name: "Test: hello.vb (with Sea context)"
+        run: |
+          OUT=$(sea test/hello.vb)
+          echo "$OUT"
+          grep -q "Sea.StartDir = ." <<< "$OUT"
 
       - name: "Test: sea_context_test.cs"
         run: sea test/sea_context_test.cs
@@ -1740,7 +1759,9 @@ jobs:
               Start-Sleep -Seconds 1
               $task = Find-Task $n
               $info = $task | Get-ScheduledTaskInfo
-              if ($info.LastRunTime -ge $start -and $task.State -ne 'Running' -and $task.State -ne 'Queued') { break }
+              # PowerShell 5.1 can replace LastRunTime seconds with minutes. Fresh tasks
+              # have result 267011 (not yet run); wait for a run to finish without timestamps.
+              if ($info.LastTaskResult -ne 267011 -and $task.State -ne 'Running' -and $task.State -ne 'Queued') { break }
               $info = $null
             }
             if (-not $info) { Fail "\SeaShell\$n did not run to completion within 180s"; continue }
@@ -1901,6 +1922,18 @@ jobs:
           }
           if ($failed) { exit 1 }
 
+      # It used to remove the user's own install instead.
+      - name: "Install test: uninstall --system without root is refused (Linux)"
+        if: matrix.os == 'linux'
+
+        run: |
+          [ "$(id -u)" -ne 0 ] || { echo "running as root - skipped"; exit 0; }
+          DATA="${XDG_DATA_HOME:-$HOME/.local/share}/seashell"
+          CODE=0
+          "$DATA/current/bin/seashell" uninstall --system || CODE=$?
+          [ "$CODE" -ne 0 ] || { echo "FAIL: exited 0"; exit 1; }
+          "$DATA/current/bin/sea" --version
+
       - name: "Install test: uninstall leaves nothing behind (Linux)"
         if: matrix.os == 'linux'
 
@@ -2015,7 +2048,9 @@ jobs:
         run: sea test/hello.cs
 
   # ── Release ──────────────────────────────────────────────────────────
-  # On master: publish packages to nuget.org after successful tests.
+  # On master: publish packages to nuget.org after successful tests, through
+  # the private GitHub repo PLN/NugetPusher (its workflow pushes every .nupkg
+  # added to `main` to nuget.org with Trusted Publishing).
 
   release:
     needs: [version, test]
@@ -2029,12 +2064,56 @@ jobs:
           name: packages
           path: nupkg/
 
-      - name: Publish to nuget.org
+      - name: Publish through NugetPusher
+        env:
+          DEPLOY_KEY: ${{ secrets.NUGETPUSHER_DEPLOY_KEY }}
+          NUGETPUSHER_URL: git@github.com:PLN/NugetPusher.git
         run: |
+          set -euo pipefail
+          # Layout: <id-lowercase>/<version>/<Id>.<version>.nupkg. The key goes to a
+          # 600 file in the job's temp dir (never echoed) and is removed on any exit.
+          work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/nugetpusher.XXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          (umask 077; printf '%s\n' "${DEPLOY_KEY//$'\r'/}" > "$work/key")
+          chmod 600 "$work/key"
+          # github.com's published host key (https://api.github.com/meta, ssh_keys).
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$work/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i '$work/key' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$work/known_hosts'"
+
+          # Shallow, blobless, sparse: only the directories written below are checked out.
+          git clone -q --depth 1 --filter=blob:none --sparse --branch main "$NUGETPUSHER_URL" "$work/repo"
+          git -C "$work/repo" config user.name PLN
+          git -C "$work/repo" config user.email PLN@users.noreply.github.com
+
+          names=()
           for pkg in nupkg/*.nupkg; do
-            echo "Publishing $(basename "$pkg") to nuget.org..."
-            dotnet nuget push "$pkg" \
-              --source https://api.nuget.org/v3/index.json \
-              --api-key "${{ secrets.NUGET_API_KEY }}" \
-              --skip-duplicate
+            file=$(basename "$pkg")
+            names+=("${file%.nupkg}")
+            ver=$(echo "$file" | sed -E 's/^.*\.([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)\.nupkg$/\1/')
+            id=${file%."$ver".nupkg}
+            dir="${id,,}/$ver"
+            echo "Publishing $file to NugetPusher..."
+            git -C "$work/repo" sparse-checkout add "$dir"
+            mkdir -p "$work/repo/$dir"
+            cp "$pkg" "$work/repo/$dir/$file"
+            git -C "$work/repo" add "$dir/$file"
           done
+
+          cd "$work/repo"
+          if git diff --cached --quiet; then
+            echo "NugetPusher already has these packages; nothing to push."
+            exit 0
+          fi
+          git commit -q -m "Add ${names[*]}"
+          # Other projects push to NugetPusher too: on a rejected push, rebase and retry.
+          for attempt in 1 2 3 4 5; do
+            if git push -q origin HEAD:main; then
+              git log -1 --format='Pushed %h to NugetPusher main'
+              exit 0
+            fi
+            [ "$attempt" -lt 5 ] || break
+            sleep $((attempt * 5))
+            git pull -q --rebase origin main
+          done
+          echo "::error::Push to NugetPusher failed after 5 attempts"
+          exit 1

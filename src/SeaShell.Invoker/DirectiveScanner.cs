@@ -43,6 +43,9 @@ public static class DirectiveScanner
 				linesRead++;
 				var trimmed = line.AsSpan().Trim();
 
+				// A shebang is no code: the compiler strips it, and directives follow it
+				if (linesRead == 1 && trimmed.StartsWith("#!")) continue;
+
 				// Only look at //sea_ directives (C#) and 'sea_ (VB)
 				if (trimmed.StartsWith("//sea_") || trimmed.StartsWith("'sea_"))
 				{

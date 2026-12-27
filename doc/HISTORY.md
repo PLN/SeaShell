@@ -1,5 +1,56 @@
 # History
 
+## v0.6.4 (2026-12-27)
+
+- Publish NuGet packages through the private NugetPusher relay with Trusted Publishing.
+- Fix the Windows automatic-update CI test's dependence on incorrect Task Scheduler timestamps.
+- **MessagePack 3.1.8 → 3.1.13**, for GHSA-qhrr-8q5h-9q3h / CVE-2026-92707 (memory
+  exhaustion when untrusted data is deserialized into `object`) and the advisories
+  fixed in 3.1.10, 3.1.11 and 3.1.13. The CVE was not reachable through SeaShell: no
+  IPC message has an `object` member. The wire format is unchanged; 3.1.8 and 3.1.13
+  peers understand each other.
+  MessagePack 3.1.13 lowers its assembly version from 3.1.x.0 to 3.1.0.0, and scripts
+  always run on the copy SeaShell ships. A script or prebuilt app run by `sea` that
+  itself uses MessagePack 3.1.0 to 3.1.8 therefore no longer starts
+  (`FileNotFoundException`): move it to MessagePack 3.1.13. Apps that embed
+  SeaShell.Host are not affected.
+
+**Installer safety** (all present in 0.6.3 and earlier):
+
+- **Linux: `seashell uninstall --system` without root removed the user's own install.**
+  It is now refused, as `install --system` already was. `uninstall` also refuses
+  options it has no use for: a misspelled flag, or `uninstall --auto off`, used to remove
+  the whole remembered scope.
+- **Windows: an elevated user install or update deleted all of `%ProgramData%\seashell`**,
+  including `inc`, the documented machine-wide include directory. Only the leftovers of
+  a pre-0.5.0 installation are removed now.
+- **The installer killed daemons and elevators of other accounts.** The last resort for
+  processes that ignore a stop request went by process name (Linux: any command line
+  that mentioned them) or by a stored process id. It now ends only processes that run
+  from the install it is working on.
+
+**Scripts:**
+
+- **VB scripts have `Sea` context.** They never connected to the launcher: each run took
+  5 seconds longer, `Sea` was empty, and a script that first used it later on hung.
+- **Directives after a `#!` line are seen before compilation.** `//sea_mutex` was silently
+  ignored there.
+- **Scripts compile as `Release` with an embedded PDB.** CPU-bound code runs several times
+  faster, and stack traces have file and line numbers, also in scripts that mix types and
+  top-level code. Note: a `Timer` or `FileSystemWatcher` held only by a local that is not
+  used again can now be garbage collected; declare it with `using var`.
+- `Sea.IsConsoleEphemeral` is now true when the console closes with the script. It was
+  always false.
+- .NET programs started by a VB script or a prebuilt app no longer inherit SeaShell's
+  startup hook.
+
+**Startup:**
+
+- All installed binaries are precompiled (ReadyToRun); CI checks the packaged archives.
+  On the development machine a cached "hello" went from 392 to 312 ms, a new one from
+  564 to 439 ms.
+- Windows: a check for a daemon that isn't running fails at once instead of after a second.
+
 ## v0.6.3 (2026-11-13)
 
 **Simpler install, update and uninstall.**

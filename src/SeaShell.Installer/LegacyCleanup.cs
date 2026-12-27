@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 
@@ -84,6 +85,42 @@ public static class LegacyCleanup
 	}
 
 	/// <summary>
+	/// Whether <paramref name="root"/> holds a pre-0.5.0 "common install". Unlike a user's
+	/// data directory it isn't SeaShell's alone, so directory names prove nothing: the
+	/// install's manifest or its launcher must be there. A redirected root (junction) is
+	/// never one; its target belongs to whoever made the link.
+	/// </summary>
+	public static bool IsCommonInstall(string root) =>
+		Directory.Exists(root) && !IsReparsePoint(root)
+		&& (File.Exists(Path.Combine(root, LegacyJsonFile)) || File.Exists(Path.Combine(root, "bin", "sea.exe")));
+
+	private static bool IsReparsePoint(string dir) =>
+		new DirectoryInfo(dir).Attributes.HasFlag(FileAttributes.ReparsePoint);
+
+	/// <summary>
+	/// Remove the pre-0.5.0 "common install" from the directory it shared with
+	/// machine-wide data that is still in use: <c>%ProgramData%\seashell\inc</c> is
+	/// the documented platform include directory. Only what that install put there
+	/// goes; the directory itself goes when nothing else is in it.
+	/// </summary>
+	public static void SweepCommonInstall(string root, Action<string>? log = null)
+	{
+		if (!Directory.Exists(root) || IsReparsePoint(root)) return;
+		if (IsCommonInstall(root)) SweepFilesystem(root, log);
+		else SweepQuarantines(root, log); // what an earlier sweep could not delete yet
+		try
+		{
+			if (Directory.EnumerateFileSystemEntries(root).Any()) return;
+			Directory.Delete(root);
+			log?.Invoke($"Removed empty {root}");
+		}
+		catch (Exception ex)
+		{
+			log?.Invoke($"Warning: could not remove {root}: {ex.Message}");
+		}
+	}
+
+	/// <summary>
 	/// Remove the pre-0.6.0 SYSTEM-install footprint: the dotnet global tool
 	/// that `--system` used to install under SYSTEM's own profile
 	/// (<c>systemprofile\.dotnet\tools\</c>) and leftover transient-task stage
@@ -159,6 +196,7 @@ public static class LegacyCleanup
 			if (marker <= 0) continue;
 			var prefix = name[..marker];
 			if (!LegacyDirectories.Contains(prefix)) continue;
+			if (!long.TryParse(name.AsSpan(marker + QuarantineSuffix.Length), NumberStyles.None, CultureInfo.InvariantCulture, out _)) continue;
 
 			if (TryDeleteRecursive(entry))
 				log?.Invoke($"Cleared deferred removal: {name}");

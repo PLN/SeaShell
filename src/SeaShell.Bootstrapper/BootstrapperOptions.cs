@@ -100,6 +100,20 @@ internal sealed record BootstrapperOptions
 	/// <summary>No scope flag and no internal targeting: the remembered scope applies.</summary>
 	public bool UsesRememberedScope => !AllMode && !UserMode && !SystemMode && Pass == null;
 
+	/// <summary>
+	/// The first option given that <c>uninstall</c> has no meaning for, or null. Removing
+	/// everything is no fallback for <c>uninstall --auto off</c> or a misspelled flag, and
+	/// an option that takes a value may have swallowed a scope flag.
+	/// </summary>
+	public string? NotForUninstall =>
+		Arguments.Length > 0 ? Arguments[0]
+		: AutoUpdate != null ? "--auto"
+		: PackageVersion != null ? "--version"
+		: Source != null ? "--source"
+		: IfNeeded ? "--if-needed"
+		: IfIdle ? "--if-idle"
+		: null;
+
 	public static BootstrapperOptions Parse(string[] args)
 	{
 		bool systemMode = false, allMode = false, userMode = false, ifNeeded = false, keepGlobalTool = false;

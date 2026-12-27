@@ -28,6 +28,12 @@ public sealed class ScriptInvoker
 	private readonly Action<string>? _log;
 	private readonly Action<string>? _verboseLog;
 
+	/// <summary>
+	/// The console window closes when the launcher exits (started by a double click).
+	/// Scripts see it as <c>Sea.IsConsoleEphemeral</c>.
+	/// </summary>
+	public bool IsConsoleEphemeral { get; init; }
+
 	public ScriptInvoker(Action<string>? log = null, Action<string>? verboseLog = null)
 	{
 		_log = log;
@@ -316,6 +322,8 @@ public sealed class ScriptInvoker
 				$"SEASHELL_PIPE={pipeName}",
 				$"SEASHELL_CLI_PID={Environment.ProcessId}",
 			};
+			if (compiled.StartupHookPath != null)
+				envVars.Add($"DOTNET_STARTUP_HOOKS={compiled.StartupHookPath}");
 
 			var spawnReq = new SpawnRequest(
 				compiled.AssemblyPath,
@@ -356,6 +364,7 @@ public sealed class ScriptInvoker
 				await using var channel = new MessageChannel(pipe);
 				await channel.SendAsync(BuildScriptInit(compiled, args,
 					reloadCount: 0, launcherPid: Environment.ProcessId,
+					isConsoleEphemeral: IsConsoleEphemeral,
 					restart: compiled.Restart, restartCount: restartCount,
 					mutexScope: compiled.MutexScope, mutexAttach: compiled.MutexAttach,
 					log: _log), ct);
@@ -446,6 +455,7 @@ public sealed class ScriptInvoker
 
 					await scriptChannel.SendAsync(BuildScriptInit(currentCompiled, args,
 						reloadCount: reloadCount, stateBase64: stateBase64, watch: true,
+						isConsoleEphemeral: IsConsoleEphemeral,
 						restart: initial.Restart, restartCount: restartCount,
 						mutexScope: initial.MutexScope, mutexAttach: initial.MutexAttach,
 						windowMode: windowMode, log: _log), ct);
@@ -659,6 +669,7 @@ public sealed class ScriptInvoker
 		{
 			await channel.SendAsync(BuildScriptInit(compiled, args,
 				reloadCount: reloadCount, stateBase64: stateBase64, watch: watch,
+				isConsoleEphemeral: IsConsoleEphemeral,
 				restart: restart, restartCount: restartCount,
 				mutexScope: compiled.MutexScope, mutexAttach: compiled.MutexAttach,
 				windowMode: windowMode, log: _log), ct);

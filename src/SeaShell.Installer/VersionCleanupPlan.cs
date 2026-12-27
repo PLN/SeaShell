@@ -29,7 +29,7 @@ public enum VersionCleanupAction
 	/// <summary>Idle daemon: ask it to stop, then remove.</summary>
 	StopThenRemove,
 
-	/// <summary>Unresponsive daemon with a live pid marker: kill it, then remove.</summary>
+	/// <summary>Unresponsive daemon: kill it if it still runs from there, then remove.</summary>
 	KillStaleThenRemove,
 
 	/// <summary>Scripts are running: leave the version alone, retry on a later install.</summary>
