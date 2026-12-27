@@ -32,6 +32,13 @@ public static class MarkerFile
 	/// <summary>Elevator process ID (written by elevator on startup).</summary>
 	public const string ElevatorPid = "elevator.pid";
 
+	/// <summary>
+	/// Present from the moment an install starts on this version until all of it succeeded.
+	/// On the active version it means that the install was cut off or something failed, and
+	/// that an update has to install it again.
+	/// </summary>
+	public const string InstallPending = "install.pending";
+
 	// ── Operations ─────────────────────────────────────────────────────
 
 	/// <summary>Full path to a marker file.</summary>

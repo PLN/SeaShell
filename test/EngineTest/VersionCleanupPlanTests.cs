@@ -42,14 +42,4 @@ public class VersionCleanupPlanTests
 
 		Assert.Empty(VersionCleanupPlan.SelectOldestFirst(installed, null));
 	}
-
-	[Theory]
-	[InlineData(DaemonProbeState.NoPipeMarker, VersionCleanupAction.Remove)]
-	[InlineData(DaemonProbeState.Idle, VersionCleanupAction.StopThenRemove)]
-	[InlineData(DaemonProbeState.Unreachable, VersionCleanupAction.KillStaleThenRemove)]
-	[InlineData(DaemonProbeState.Busy, VersionCleanupAction.SkipInUse)]
-	public void ProbeState_DecidesHowFarCleanupMayGo(DaemonProbeState state, VersionCleanupAction expected)
-	{
-		Assert.Equal(expected, VersionCleanupPlan.Decide(state));
-	}
 }

@@ -30,6 +30,7 @@ internal sealed class AutoUpdateCommand
 	private readonly bool _isWindows;
 	private bool _relaunchedOnly;
 	private bool _systemRefused;
+	private bool _systemUnknown;
 
 	/// <summary><c>--source</c> as the entries store it (a local path made absolute).</summary>
 	private readonly string? _source;
@@ -67,7 +68,14 @@ internal sealed class AutoUpdateCommand
 			Console.WriteLine(_source == _options.Source ? $"  Source: {_source}" : $"  Source: {_source} (from '{_options.Source}')");
 
 		var rootAmbient = !_isWindows && Elevation.IsElevatedOrRoot(false);
-		var parts = rootAmbient ? ScopeParts.System : _options.Pass ?? ResolveScope();
+		var parts = rootAmbient ? ScopeParts.System : _options.Pass ?? (on ? ResolveScope() : ScopeForOff());
+		if (!on && _options.Pass != null)
+		{
+			// Elevated now, so an install that could not be seen before can be
+			var detected = ScopeProbe.Detect(_isWindows);
+			parts |= detected.Present & ScopeParts.System;
+			_systemUnknown = (detected.Unknown & ~parts & ScopeParts.System) != 0;
+		}
 
 		// The user's entry records the user's dotnet; root's own process checks
 		// its candidates itself (ChooseSystemDotnet).
@@ -84,6 +92,7 @@ internal sealed class AutoUpdateCommand
 		Console.WriteLine();
 		Console.WriteLine(exit switch
 		{
+			0 when _systemUnknown => $"  {{~}} Automatic updates are off for {user.DisplayName}; a {(_isWindows ? "SYSTEM" : "root")} install that may still have them could not be ruled out.",
 			0 => $"  {{~}} Automatic updates are {(on ? "on" : "off")}.",
 			SystemDotnet.RefusedExitCode => $"  Automatic updates: {(rootAmbient ? "root's entry was not created" : $"on for {user.DisplayName}; the {(_isWindows ? "SYSTEM" : "root")} entry was not created")} (see above).",
 			_ => "  Automatic updates: not every entry could be changed (see above).",
@@ -99,6 +108,23 @@ internal sealed class AutoUpdateCommand
 		if (resolution.Unresolved != ScopeParts.None)
 			Console.WriteLine($"  NOTE: an existing {ScopeTokens.Describe(resolution.Unresolved)} install could not be ruled out; 'seashell install --all' records the full scope.");
 		return resolution.Parts;
+	}
+
+	/// <summary>
+	/// Everything that may have an entry: the remembered scope and what else is installed.
+	/// <c>install --user</c> narrows the scope, but leaves the other installs and their entries.
+	/// </summary>
+	private ScopeParts ScopeForOff()
+	{
+		var recorded = ResolveScope();
+		var detected = ScopeProbe.Detect(_isWindows);
+		var others = detected.Present & ~recorded;
+		if (others != ScopeParts.None)
+			Console.WriteLine($"  Also installed, outside that scope: {ScopeTokens.Describe(others)}");
+		_systemUnknown = (detected.Unknown & ~recorded & ScopeParts.System) != 0;
+		if (_systemUnknown)
+			Console.WriteLine($"  NOTE: a {(_isWindows ? "SYSTEM" : "root")} install could not be ruled out from here; if there is one, run this again {(_isWindows ? "from an elevated prompt" : "as root")} to turn its updates off.");
+		return recorded | others;
 	}
 
 	// The entry records this dotnet; it must exist and have the SDK that

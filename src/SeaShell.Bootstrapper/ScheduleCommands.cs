@@ -1,5 +1,6 @@
 using System;
-using System.Linq;
+using System.Collections.Generic;
+using System.Diagnostics;
 using SeaShell.Installer;
 
 namespace SeaShell.Bootstrapper;
@@ -23,17 +24,9 @@ internal sealed class ScheduleCommands
 			return 1;
 		}
 
-		if (scheduleArgs.Length == 0)
-		{
-			Console.WriteLine(EnvironmentProbe.RunProcess(seaPath, "--schedule-list").Trim());
-			return 0;
-		}
-
-		var allArgs = "--schedule " + string.Join(" ", scheduleArgs.Select(QuoteArg));
-		var output = EnvironmentProbe.RunProcess(seaPath, allArgs).Trim();
-		if (!string.IsNullOrEmpty(output))
-			Console.WriteLine(output);
-		return 0;
+		return scheduleArgs.Length == 0
+			? RunSea(seaPath, ["--schedule-list"])
+			: RunSea(seaPath, ["--schedule", .. scheduleArgs]);
 	}
 
 	public int Unschedule(string[] unschedArgs)
@@ -51,11 +44,22 @@ internal sealed class ScheduleCommands
 			return 1;
 		}
 
-		var output = EnvironmentProbe.RunProcess(seaPath, $"--unschedule {QuoteArg(unschedArgs[0])}").Trim();
-		if (!string.IsNullOrEmpty(output))
-			Console.WriteLine(output);
-		return 0;
+		return RunSea(seaPath, ["--unschedule", unschedArgs[0]]);
 	}
 
-	private static string QuoteArg(string s) => s.Contains(' ') ? $"\"{s}\"" : s;
+	/// <summary>Run <c>sea</c> on this console and return its exit code.</summary>
+	internal static int RunSea(string seaPath, IReadOnlyList<string> args)
+	{
+		try
+		{
+			using var proc = Process.Start(new ProcessStartInfo(seaPath, args) { UseShellExecute = false })!;
+			proc.WaitForExit();
+			return proc.ExitCode;
+		}
+		catch (Exception ex)
+		{
+			Console.Error.WriteLine($"  Could not run {seaPath}: {ex.Message}");
+			return 1;
+		}
+	}
 }

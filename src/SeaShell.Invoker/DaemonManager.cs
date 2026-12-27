@@ -78,7 +78,15 @@ public static class DaemonManager
 			verboseLog?.Invoke("daemon starting (task)");
 			return 0;
 		}
+		return StartDaemonProcess(log, verboseLog);
+	}
 
+	/// <summary>
+	/// Start the daemon as a process of our own. On Windows also when its task was started but
+	/// doesn't run: that needs a desktop session of the user, which SSH doesn't have.
+	/// </summary>
+	public static int StartDaemonProcess(Action<string>? log = null, Action<string>? verboseLog = null)
+	{
 		// Find daemon binary via marker file. Escalate diagnostic to the top-level
 		// log when discovery fails so users see *why* without needing verbose mode.
 		string? discoveryDetail = null;

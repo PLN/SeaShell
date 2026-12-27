@@ -29,6 +29,9 @@ public sealed record TargetFacts
 	/// <summary>The elevator task of the active version is registered (Windows user target).</summary>
 	public required PartPresence ElevatorTask { get; init; }
 
+	/// <summary>The install that made this version active did not finish (<see cref="MarkerFile.InstallPending"/>).</summary>
+	public bool Unfinished { get; init; }
+
 	/// <summary>
 	/// The Windows SYSTEM target as a non-elevated process sees it: SYSTEM's
 	/// data dir is unreadable and its daemon task is usually not listed, but a
@@ -79,6 +82,7 @@ public static class UpdateDecision
 	{
 		if (!Version.TryParse(installerVersion, out var mine)) return UpdateTargetAction.Install;
 		if (facts.ActiveVersion != mine) return UpdateTargetAction.Install;
+		if (facts.Unfinished) return UpdateTargetAction.Install;
 		if (facts.Daemon != PartPresence.Present) return UpdateTargetAction.Install;
 		if (facts.Binaries != PartPresence.Present) return UpdateTargetAction.Install;
 

@@ -38,10 +38,29 @@ public sealed class MessageChannel : IAsyncDisposable
 	private const int TagSize = 1;    // MessageType byte
 	private const uint MaxMessageSize = 4 * 1024 * 1024; // 4 MB
 
-	private static readonly MessagePackSerializerOptions MsgPackOpts =
-		MessagePackSerializerOptions.Standard
-			.WithResolver(ContractlessStandardResolver.Instance)
-			.WithSecurity(MessagePackSecurity.UntrustedData);
+	/// <summary>
+	/// For the messages <see cref="WireCodec"/> doesn't handle. A class of its own: only
+	/// setting this up costs an ordinary script run tens of milliseconds.
+	/// </summary>
+	private static class Serializer
+	{
+		private static readonly MessagePackSerializerOptions Options =
+			MessagePackSerializerOptions.Standard
+				.WithResolver(StandardResolver.Instance)
+				.WithSecurity(MessagePackSecurity.UntrustedData);
+
+		public static byte[] Write(Type type, object message, CancellationToken ct) =>
+			MessagePackSerializer.Serialize(type, message, Options, ct);
+
+		public static object? Read(Type type, ReadOnlyMemory<byte> payload, CancellationToken ct) =>
+			MessagePackSerializer.Deserialize(type, payload, Options, ct);
+	}
+
+	internal static byte[] Encode(Type type, object message, CancellationToken ct = default) =>
+		WireCodec.TryWrite(message) ?? Serializer.Write(type, message, ct);
+
+	internal static object? Decode(MessageType tag, Type type, ReadOnlyMemory<byte> payload, CancellationToken ct = default) =>
+		WireCodec.TryRead(tag, payload) ?? Serializer.Read(type, payload, ct);
 
 	public MessageChannel(Stream stream, bool leaveOpen = false)
 	{
@@ -55,7 +74,7 @@ public sealed class MessageChannel : IAsyncDisposable
 	public async ValueTask SendAsync<T>(T message, CancellationToken ct = default) where T : notnull
 	{
 		var tag = MessageTypeMap.GetTag<T>();
-		var payload = MessagePackSerializer.Serialize(message, MsgPackOpts, ct);
+		var payload = Encode(typeof(T), message, ct);
 		await WriteFrameAsync(tag, payload, ct).ConfigureAwait(false);
 	}
 
@@ -63,7 +82,7 @@ public sealed class MessageChannel : IAsyncDisposable
 	public async ValueTask SendAsync(MessageType tag, object message, CancellationToken ct = default)
 	{
 		var clrType = MessageTypeMap.GetClrType(tag);
-		var payload = MessagePackSerializer.Serialize(clrType, message, MsgPackOpts, ct);
+		var payload = Encode(clrType, message, ct);
 		await WriteFrameAsync(tag, payload, ct).ConfigureAwait(false);
 	}
 
@@ -207,7 +226,7 @@ public sealed class MessageChannel : IAsyncDisposable
 					payloadMemory = payloadSlice.ToArray();
 				}
 
-				message = MessagePackSerializer.Deserialize(clrType, payloadMemory, MsgPackOpts, ct)
+				message = Decode(messageType, clrType, payloadMemory, ct)
 					?? throw new InvalidOperationException($"MessagePack deserialization returned null for {messageType}");
 			}
 			else

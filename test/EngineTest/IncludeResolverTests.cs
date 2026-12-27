@@ -163,4 +163,20 @@ public class IncludeResolverTests
 		Directory.CreateDirectory(dir);
 		return dir;
 	}
+
+	// The daemon resolves includes in a directory of its own
+	[Fact]
+	public void Resolve_RelativeIncludeDir_IsRelativeToTheScript()
+	{
+		var dir = CreateTempDir();
+		try
+		{
+			Directory.CreateDirectory(Path.Combine(dir, "shared"));
+			File.WriteAllText(Path.Combine(dir, "main.cs"), "//sea_incdir shared\n//sea_inc helper.cs\n");
+			File.WriteAllText(Path.Combine(dir, "shared", "helper.cs"), "class Helper { }\n");
+
+			Assert.Equal(2, new IncludeResolver().Resolve(Path.Combine(dir, "main.cs")).Sources.Count);
+		}
+		finally { Directory.Delete(dir, true); }
+	}
 }

@@ -1,5 +1,76 @@
 # History
 
+## v0.6.5 (2026-12-27)
+
+All of these were in 0.6.4 and earlier too.
+
+**Scripts:**
+
+- **`//sea_ref` works.** A script compiled against the assembly and then failed at its first
+  call (`FileNotFoundException`), because the DLL was never copied next to it. It is now
+  copied, is part of the cache key and the watch list, and a relative path is relative to
+  the file that names it. A missing one is named in the compile error.
+- `//sea_incdir` with a relative path is relative to the file that names it, not to the
+  daemon's directory.
+- `[assembly: ...]` attributes are kept in scripts that mix types and top-level code. They
+  were dropped without a message.
+- The first run of a script with a versionless `//sea_nuget` that still had to be downloaded
+  is cached: the second run compiled it again.
+- A compile that was cut off no longer leaves incomplete files for the next one to use.
+- A script can have the name of an assembly it uses (`Dapper.cs` with `//sea_nuget Dapper`).
+- `--watch` follows the files that a script starts to use while it is being watched.
+
+**Startup** (development machine; Linux in WSL):
+
+- A cached "hello" takes 149 ms instead of 314 (Linux: 126 instead of 285), a new script 245
+  instead of 448, and the first new script after a daemon start 495 instead of 841. The
+  daemon also uses less memory.
+- The launcher asks the daemon directly instead of checking first that it is there, sets up
+  MessagePack's serializer and JSON reflection only when needed, and the daemon keeps the
+  framework references and warms up the compiler. Messages between versions are unchanged.
+- Programs without SeaShell's runtime (native or self-contained executables) return when
+  they exit. The launcher waited 5 seconds for their pipe.
+
+**SeaShell.Host:**
+
+- A relative script path is relative to the calling program, not to the daemon.
+- `//sea_elevate` scripts started from a host that is not elevated get its working directory,
+  environment variables and messages, and their output is captured. It went to the host's
+  own console.
+
+**Install and update:**
+
+- The new version is unpacked next to the active one, checked, and its daemon started,
+  before anything of the active version is touched. If that fails, the new one is removed
+  again and everything runs on. An install stopped all daemons and tasks first, so one that
+  failed left nothing running.
+- `current` is switched in one step. It was removed and made again, and a `sea` or a
+  scheduled script started in between failed.
+- Watch sessions, REPLs and elevated scripts are no longer cut off: a version that is in use
+  keeps running and is removed when it is idle.
+- An install that is interrupted after the switch is finished by the next `seashell update`.
+- The install starts the daemon, also on Linux and for root, and reports an error when it
+  does not answer.
+- Reinstalling the active version leaves its daemon alone, unless files changed or it hangs.
+- Windows: the daemon starts for an account without a desktop session (SSH), where its task
+  can't run. `sea` waited for it and failed.
+- Linux: closing the terminal or Ctrl+C in the script that started the daemon no longer
+  ends the daemon.
+- `sea --stop` ends the elevator on a Windows that is not in English.
+
+**Commands:**
+
+- `seashell schedule` and `unschedule` return the real exit code instead of always 0.
+- Scheduled scripts with a space in their path run (Windows).
+- Linux: `schedule` and `unschedule` no longer replace the crontab when it can't be read,
+  and find `sea` in the current install when it is not on `PATH`. Scheduling or
+  unscheduling `job.cs` no longer removes `job-daily.cs`.
+- `seashell update --auto off` also turns off the updates of an install that
+  `install --user` left outside the remembered scope, and says so when it can't tell
+  whether there is one.
+- Two elevated scripts started while the elevator was still starting could make one of
+  them fail with "Elevator did not connect in time".
+
 ## v0.6.4 (2026-12-27)
 
 - Publish NuGet packages through the private NugetPusher relay with Trusted Publishing.

@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Xml.Linq;
+using SeaShell.Installer;
 
 namespace SeaShell.Invoker;
 
@@ -406,7 +407,7 @@ public static class ScriptScheduler
 
 	// ── Windows: Task XML generation ───────────────────────────────────
 
-	private static string BuildScriptTaskXml(string command, string scriptPath, string workingDir, ScheduleSpec spec)
+	internal static string BuildScriptTaskXml(string command, string scriptPath, string workingDir, ScheduleSpec spec)
 	{
 		XNamespace ns = "http://schemas.microsoft.com/windows/2004/02/mit/task";
 		var userId = $"{Environment.UserDomainName}\\{Environment.UserName}";
@@ -417,7 +418,7 @@ public static class ScriptScheduler
 		var execContent = new List<XElement>
 		{
 			new XElement(ns + "Command", command),
-			new XElement(ns + "Arguments", scriptPath),
+			new XElement(ns + "Arguments", scriptPath.Contains(' ') ? $"\"{scriptPath}\"" : scriptPath),
 			new XElement(ns + "WorkingDirectory", workingDir),
 		};
 
@@ -558,6 +559,7 @@ public static class ScriptScheduler
 	// deliberately outside this namespace: listing, replacing and removing
 	// scripts here never match it.
 	private const string CronTag = "# seashell:";
+	private const string CrontabUnreadable = "Could not read the crontab ('crontab -l' failed); nothing was changed.";
 
 	private static int ScheduleLinux(string scriptPath, ScheduleSpec spec, Action<string>? log)
 	{
@@ -574,7 +576,7 @@ public static class ScriptScheduler
 		var seaPath = FindSeaLinux();
 		if (seaPath == null)
 		{
-			log?.Invoke("sea not found on PATH or in ~/.local/share/seashell/bin");
+			log?.Invoke($"sea not found on PATH or in {SeaShellPaths.CurrentBinDir}");
 			return 1;
 		}
 
@@ -582,13 +584,18 @@ public static class ScriptScheduler
 		var fullLine = $"{cronLine} {tag}";
 
 		// Read existing crontab, filter out old entry for this script, append new
-		var existing = ReadCrontab();
+		var existing = Crontab.Read();
+		if (existing == null)
+		{
+			log?.Invoke(CrontabUnreadable);
+			return 1;
+		}
 		var lines = existing
-			.Where(l => !l.Contains(tag))
+			.Where(l => !HasTag(l, tag))
 			.Append(fullLine)
 			.ToList();
 
-		if (!WriteCrontab(lines))
+		if (!Crontab.Write(lines))
 		{
 			log?.Invoke("Failed to write crontab.");
 			return 1;
@@ -599,11 +606,20 @@ public static class ScriptScheduler
 		return 0;
 	}
 
+	/// <summary>The whole tag, at the end of the line: "job" is not "job-daily".</summary>
+	internal static bool HasTag(string cronLine, string tag) =>
+		cronLine.TrimEnd().EndsWith(" " + tag, StringComparison.Ordinal);
+
 	private static int UnscheduleLinux(string scriptStem, Action<string>? log)
 	{
 		var tag = $"{CronTag}{scriptStem}";
-		var existing = ReadCrontab();
-		var filtered = existing.Where(l => !l.Contains(tag)).ToList();
+		var existing = Crontab.Read();
+		if (existing == null)
+		{
+			log?.Invoke(CrontabUnreadable);
+			return 1;
+		}
+		var filtered = existing.Where(l => !HasTag(l, tag)).ToList();
 
 		if (filtered.Count == existing.Count)
 		{
@@ -611,7 +627,7 @@ public static class ScriptScheduler
 			return 1;
 		}
 
-		if (!WriteCrontab(filtered))
+		if (!Crontab.Write(filtered))
 		{
 			log?.Invoke("Failed to write crontab.");
 			return 1;
@@ -623,7 +639,12 @@ public static class ScriptScheduler
 
 	private static int ListLinux(Action<string>? log)
 	{
-		var existing = ReadCrontab();
+		var existing = Crontab.Read();
+		if (existing == null)
+		{
+			log?.Invoke(CrontabUnreadable);
+			return 1;
+		}
 		var found = false;
 
 		foreach (var line in existing)
@@ -685,54 +706,8 @@ public static class ScriptScheduler
 		catch { }
 
 		// Check standard install location
-		var installPath = Path.Combine(
-			Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-			".local", "share", "seashell", "bin", "sea");
+		var installPath = Path.Combine(SeaShellPaths.CurrentBinDir, "sea");
 		return File.Exists(installPath) ? installPath : null;
-	}
-
-	private static List<string> ReadCrontab()
-	{
-		try
-		{
-			var psi = new ProcessStartInfo("crontab", "-l")
-			{
-				UseShellExecute = false,
-				RedirectStandardOutput = true,
-				RedirectStandardError = true,
-			};
-			using var proc = Process.Start(psi)!;
-			var output = proc.StandardOutput.ReadToEnd();
-			proc.WaitForExit(3_000);
-			if (proc.ExitCode != 0) return new List<string>();
-			return output.Split('\n').ToList();
-		}
-		catch { return new List<string>(); }
-	}
-
-	private static bool WriteCrontab(List<string> lines)
-	{
-		var tmpFile = Path.GetTempFileName();
-		try
-		{
-			// Remove trailing empty lines, ensure single trailing newline
-			while (lines.Count > 0 && string.IsNullOrWhiteSpace(lines[^1]))
-				lines.RemoveAt(lines.Count - 1);
-			File.WriteAllText(tmpFile, string.Join("\n", lines) + "\n");
-
-			var psi = new ProcessStartInfo("crontab", tmpFile)
-			{
-				UseShellExecute = false,
-				RedirectStandardError = true,
-			};
-			using var proc = Process.Start(psi)!;
-			proc.WaitForExit(3_000);
-			return proc.ExitCode == 0;
-		}
-		finally
-		{
-			try { File.Delete(tmpFile); } catch { }
-		}
 	}
 
 	private static string QuoteShell(string s) =>

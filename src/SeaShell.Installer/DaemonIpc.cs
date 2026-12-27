@@ -21,13 +21,19 @@ public static class DaemonIpc
 			await using var conn = await TransportClient.ConnectAsync(address, timeoutMs);
 			var reply = await conn.RequestAsync(new PingRequest(), TimeSpan.FromSeconds(5));
 			if (reply == null) return null;
-			return reply.Value.Message as PingResponse;
+			return reply.Value.Message is PingResponse ping ? WithoutThisConnection(ping) : null;
 		}
 		catch
 		{
 			return null;
 		}
 	}
+
+	/// <summary>Daemons before 0.6.1.252 counted the ping's own connection as a session.</summary>
+	internal static PingResponse WithoutThisConnection(PingResponse ping) =>
+		Version.TryParse(ping.Version, out var version) && version < new Version(0, 6, 1, 252)
+			? ping with { ActiveScripts = Math.Max(0, ping.ActiveScripts - 1) }
+			: ping;
 
 	/// <summary>Send StopRequest to the daemon. Returns true if the daemon acknowledged.
 	/// Default timeout is generous: a daemon mid-compilation needs a moment to wind

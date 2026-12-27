@@ -42,12 +42,14 @@ public sealed class ScriptCompilerCacheTests : IDisposable
 		// Simulate a compile that died after writing the dll + runtimeconfig.
 		File.Delete(first.ManifestPath!);
 		File.Delete(Path.Combine(outputDir, "cachetest.complete"));
+		File.WriteAllBytes(first.RuntimeConfigPath!, []);
 
 		var second = compiler.Compile(script, Array.Empty<string>());
 		Assert.True(second.Success, second.Error);
 		Assert.NotNull(second.ManifestPath);
 		Assert.True(File.Exists(second.ManifestPath));
 		Assert.True(File.Exists(Path.Combine(outputDir, "cachetest.complete")));
+		Assert.NotEmpty(File.ReadAllBytes(second.RuntimeConfigPath!));
 	}
 
 	[Fact]
@@ -71,6 +73,23 @@ public sealed class ScriptCompilerCacheTests : IDisposable
 		Assert.True(File.Exists(second.ManifestPath));
 		Assert.True(File.Exists(second.DepsJsonPath));
 		Assert.True(File.Exists(marker));
+	}
+
+	[Fact]
+	public void Compile_UnfinishedFileInUse_IsRepairedByTheNextCompile()
+	{
+		var compiler = new ScriptCompiler(Path.Combine(_root, "cache"));
+		var script = WriteScript();
+		var first = compiler.Compile(script, []);
+		Assert.True(first.Success, first.Error);
+
+		File.Delete(Path.Combine(Path.GetDirectoryName(first.RuntimeConfigPath)!, "cachetest.complete"));
+		File.WriteAllBytes(first.RuntimeConfigPath!, []);
+		using (new FileStream(first.RuntimeConfigPath!, FileMode.Open, FileAccess.Read, FileShare.Read))
+			compiler.Compile(script, []);
+
+		Assert.True(compiler.Compile(script, []).Success);
+		Assert.NotEmpty(File.ReadAllBytes(first.RuntimeConfigPath!));
 	}
 
 	[Fact]

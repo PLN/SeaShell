@@ -197,6 +197,10 @@ installed.
 
 Use `seashell start` / `seashell stop` to manage the daemon lifecycle.
 
+An install or update puts the new version next to the active one and switches to it when
+its daemon answers; if anything fails before that, the active version stays as it is. Watch
+sessions and REPLs keep running on the old version, which is removed once it is idle.
+
 ## Quick Start
 
 ```
@@ -242,7 +246,7 @@ SeaShell is inspired by and grateful to [CS-Script](https://github.com/oleg-shil
 | `//sea_nuget Serilog 4.0.0` | NuGet package with specific version |
 | `//sea_inc MyLib.cs` | Include a source file |
 | `//sea_incdir %ProgramData%/mylibs` | Add an include search directory (env vars expanded) |
-| `//sea_ref path/to/lib.dll` | Explicit assembly reference |
+| `//sea_ref path/to/lib.dll` | Reference an assembly; it is copied next to the compiled script. Its own dependencies need a `//sea_ref` too |
 | `//sea_webapp` | Enable ASP.NET Core shared framework |
 | `//sea_elevate` | Run elevated (via Elevator; ignored on Linux) |
 | `//sea_watch` | Hot-swap: recompile and restart on source file changes |
@@ -263,6 +267,9 @@ CS-Script compatibility: `//css_inc`, `//css_nuget`, `//css_ref`, `//css_webapp`
 3. `SEASHELL_INC` environment variable
 4. Platform include directory (`%ProgramData%\seashell\inc\` or `/usr/local/share/seashell/inc/`)
 5. CS-Script fallback: `%ProgramData%\cs-script\inc\`
+
+Relative `//sea_incdir` and `//sea_ref` paths are relative to the file that contains them.
+`//sea_ref` files are looked up in the same places as includes.
 
 ### Environment Variable Expansion
 

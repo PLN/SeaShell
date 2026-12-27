@@ -84,4 +84,12 @@ public static class VersionDiscovery
 		if (target == null) return null;
 		return ParseVersionDir(Path.GetFileName(target));
 	}
+
+	/// <summary>
+	/// Whether a version was superseded: older than <c>current</c>, and the installer took its
+	/// <c>daemon.path</c> marker away. It may still run for a session that was going on.
+	/// </summary>
+	public static bool IsRetired(string dataDir, Version version) =>
+		GetCurrentVersion(dataDir) is { } current && version < current
+		&& !MarkerFile.Exists(SeaShellPaths.VersionDirIn(dataDir, version.ToString()), MarkerFile.DaemonPath);
 }

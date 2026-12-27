@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
 using SeaShell;
 using SeaShell.Installer;
@@ -91,7 +92,9 @@ internal sealed class StatusReporter
 				var isCurrent = currentVersion != null && ver == currentVersion ? " *" : "";
 				var daemon = MarkerFile.Exists(dir, MarkerFile.DaemonPath) ? "daemon: ok" : "daemon: -";
 				var elevator = MarkerFile.Exists(dir, MarkerFile.ElevatorPath) ? "elevator: ok" : "elevator: -";
-				Console.WriteLine($"    v{ver}{isCurrent}  {daemon}  {elevator}");
+				var inUse = VersionDiscovery.IsRetired(SeaShellPaths.DataDir, ver)
+					&& InstalledProcesses.Find(dir, InstalledProcesses.Daemon).Any() ? "  (still running for an open session)" : "";
+				Console.WriteLine($"    v{ver}{isCurrent}  {daemon}  {elevator}{inUse}");
 			}
 		}
 
@@ -193,7 +196,7 @@ internal sealed class StatusReporter
 			if (current != null) return current;
 		}
 		if (ScopeProbe.SystemTaskVersion(out var taskVersion) && taskVersion != null) return taskVersion;
-		return ScopeProbe.SystemEndpointVersion();
+		return ScopeProbe.SystemEndpointVersions().Max();
 	}
 
 	/// <summary>

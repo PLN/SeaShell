@@ -88,14 +88,6 @@ public class InstallAllPlanTests
 		Assert.Equal(expected, InstallAllPlanner.ShouldSkipUserParts(invoker, elevated));
 	}
 
-	[Theory]
-	[InlineData(false, true)]  // the user pass installed something -> start the chain
-	[InlineData(true, false)]  // it skipped (newer version active) -> leave it alone
-	public void UserServiceChain_StartsOnlyWhenTheUserPassInstalledSomething(bool skippedNewerVersion, bool expected)
-	{
-		Assert.Equal(expected, InstallAllPlanner.ShouldStartUserServiceChain(skippedNewerVersion));
-	}
-
 	[Fact]
 	public void Linux_UserWithRootScope_UserPassHereThenRootPassThroughSudo()
 	{

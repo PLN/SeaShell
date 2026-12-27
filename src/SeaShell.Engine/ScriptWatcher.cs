@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -12,7 +13,7 @@ namespace SeaShell.Engine;
 /// </summary>
 public sealed class ScriptWatcher : IDisposable
 {
-	private readonly List<FileSystemWatcher> _watchers = new();
+	private readonly Dictionary<string, FileSystemWatcher> _watchers = new(CacheTracker.PathComparer);
 	private readonly Timer _debounce;
 	private readonly int _debounceMs;
 
@@ -23,19 +24,26 @@ public sealed class ScriptWatcher : IDisposable
 	{
 		_debounceMs = debounceMs;
 		_debounce = new Timer(OnDebounceElapsed);
+		Update(filePaths);
+	}
 
-		var dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-		foreach (var filePath in filePaths)
+	/// <summary>Watch these files from now on. A change that was already seen is still reported.</summary>
+	public void Update(IEnumerable<string> filePaths)
+	{
+		var wanted = new HashSet<string>(filePaths, CacheTracker.PathComparer);
+		foreach (var path in _watchers.Keys.Where(p => !wanted.Contains(p)).ToList())
 		{
+			_watchers[path].Dispose();
+			_watchers.Remove(path);
+		}
+
+		foreach (var filePath in wanted)
+		{
+			if (_watchers.ContainsKey(filePath)) continue;
 			var dir = Path.GetDirectoryName(filePath);
 			var file = Path.GetFileName(filePath);
 			if (dir == null || file == null) continue;
 			if (!Directory.Exists(dir)) continue;
-
-			// One watcher per unique directory
-			if (!dirs.Add(dir + "|" + file))
-				continue;
 
 			var watcher = new FileSystemWatcher(dir, file)
 			{
@@ -47,7 +55,7 @@ public sealed class ScriptWatcher : IDisposable
 			watcher.Changed += OnFileChanged;
 			watcher.Created += OnFileChanged;
 			watcher.Renamed += (s, e) => OnFileChanged(s, e);
-			_watchers.Add(watcher);
+			_watchers.Add(filePath, watcher);
 		}
 	}
 
@@ -69,7 +77,7 @@ public sealed class ScriptWatcher : IDisposable
 	public void Dispose()
 	{
 		_debounce.Dispose();
-		foreach (var w in _watchers)
+		foreach (var w in _watchers.Values)
 		{
 			w.EnableRaisingEvents = false;
 			w.Dispose();

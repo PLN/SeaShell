@@ -1,19 +1,21 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
 using SeaShell;
 using SeaShell.Installer;
+using SeaShell.Ipc;
+using SeaShell.Protocol;
 
 namespace SeaShell.Bootstrapper;
 
 /// <summary>
-/// End-to-end verification after an install: marker contents resolve to real
-/// files, the junction points where we expect, the sea binary reports our
-/// version, and scheduled tasks plus file associations are wired up correctly.
-/// For the SYSTEM target this includes waiting for the just-started daemon to
-/// come up and answer a ping (the daemon writes its pid/pipe markers under its
-/// own identity — self-reporting doubles as verification).
+/// The checks of an install. Before the switch (<see cref="CheckStaged"/> and
+/// <see cref="DaemonLiveAsync"/>): the files are complete, the sea binary reports our
+/// version, and the daemon answers. After it (<see cref="VerifyAsync"/>): the junction
+/// points where we expect, and tasks, links and file associations are wired up.
 ///
 /// Each check collects its inputs and reports; the pass/fail decision itself
 /// lives in <see cref="VerificationRules"/>.
@@ -24,16 +26,37 @@ internal sealed class InstallationVerifier
 
 	public InstallationVerifier(InstallTarget target) => _target = target;
 
+	/// <summary>The new version in its own directory, before anything uses it.</summary>
+	public bool CheckStaged(string seaPath, IReadOnlyCollection<(string Path, long Length)>? files)
+	{
+		Console.WriteLine("  Checking the new version...");
+		if (InstallFault.At("check")) return false;
+
+		var ok = UpdateDecision.BinariesComplete(files, relative =>
+			new FileInfo(Path.Combine(_target.BinDir, relative)) is { Exists: true } info ? info.Length : null) == PartPresence.Present;
+		Console.WriteLine($"    files → {(ok ? "OK" : "FAIL (missing or incomplete)")}");
+
+		ok &= VerifyMarkerPointsToExistingFile(MarkerFile.DaemonPath, "daemon.path");
+		ok &= VerifyMarkerPointsToExistingFile(MarkerFile.ElevatorPath, "elevator.path");
+		ok &= VerifySeashell();
+
+		var reported = EnvironmentProbe.RunProcess(seaPath, "--version").Trim();
+		if (VerificationRules.SeaReportsVersion(reported, _target.Version))
+			Console.WriteLine($"    sea --version → OK ({reported})");
+		else
+		{
+			Console.Error.WriteLine($"    sea --version → FAIL (got {reported}, expected v{_target.Version})");
+			ok = false;
+		}
+		return ok;
+	}
+
 	/// <param name="seaPath">The extracted <c>sea</c> launcher.</param>
 	/// <param name="expectElevator">This pass registered the elevator task, so it must be there.</param>
 	public async Task<bool> VerifyAsync(string seaPath, bool expectElevator)
 	{
 		Console.WriteLine("  Verifying installation...");
 		var ok = true;
-
-		ok &= VerifyMarkerPointsToExistingFile(MarkerFile.DaemonPath, "daemon.path");
-		ok &= VerifyMarkerPointsToExistingFile(MarkerFile.ElevatorPath, "elevator.path");
-		ok &= VerifySeashell();
 
 		var junctionTarget = JunctionHelper.ReadTarget(_target.CurrentDir);
 		if (VerificationRules.JunctionPointsToVersion(junctionTarget, _target.VersionDir))
@@ -46,16 +69,8 @@ internal sealed class InstallationVerifier
 			ok = false;
 		}
 
-		var verResult = EnvironmentProbe.RunProcess(seaPath, "--version").Trim();
-		if (VerificationRules.SeaReportsVersion(verResult, _target.Version))
-		{
-			Console.WriteLine($"    sea --version → OK ({verResult})");
-		}
-		else
-		{
-			Console.Error.WriteLine($"    sea --version → FAIL (got {verResult}, expected v{_target.Version})");
-			ok = false;
-		}
+		ok &= VerifyLinks();
+		ok &= await DaemonLiveAsync(_target.IsSystemTarget ? "daemon (SYSTEM)" : "daemon");
 
 		if (_target.IsSystemTarget)
 		{
@@ -65,12 +80,6 @@ internal sealed class InstallationVerifier
 			else
 				Console.Error.WriteLine("    daemon task (SYSTEM) → FAIL (not registered)");
 			ok &= sysDaemonState != null;
-
-			// The daemon was started above; wait for it to come up and answer.
-			// It writes daemon.pid/daemon.pipe under its own (SYSTEM) identity at
-			// startup, and the pipe ACL admits Administrators — so an elevated
-			// installer can confirm the full chain end-to-end.
-			ok &= await DaemonLiveAsync("daemon (SYSTEM)");
 			// No elevator and no file associations under SYSTEM — nothing else to check.
 		}
 		else if (_target.IsWindows)
@@ -110,36 +119,80 @@ internal sealed class InstallationVerifier
 	}
 
 	/// <summary>
-	/// Wait for the freshly-started daemon of THIS version to write its pipe
-	/// marker and answer a ping. Polling is cheap: a ping against a stale pipe
-	/// (same-version reinstall) fails at once. The budget is for a slow machine.
+	/// Wait for the daemon of THIS version to answer. A ping where nothing listens fails at
+	/// once; the budget is for a slow machine.
 	/// </summary>
 	public async Task<bool> DaemonLiveAsync(string label)
 	{
 		var budget = TimeSpan.FromSeconds(45);
-		var waited = Stopwatch.StartNew();
-		while (waited.Elapsed < budget)
+		if (await PingUntilAsync(budget, _ => true) is { } ping)
 		{
-			var pipe = MarkerFile.Read(_target.VersionDir, MarkerFile.DaemonPipe);
-			if (!string.IsNullOrEmpty(pipe))
-			{
-				var ping = await DaemonIpc.PingAsync(pipe, timeoutMs: 1000);
-				if (ping != null && VerificationRules.DaemonReportsVersion(ping.Version, _target.Version))
-				{
-					Console.WriteLine($"    {label} → OK (pid {ping.Pid}, v{ping.Version})");
-					return true;
-				}
-			}
-			await Task.Delay(100);
+			Console.WriteLine($"    {label} → OK (pid {ping.Pid}, v{ping.Version})");
+			return true;
 		}
-		Console.Error.WriteLine($"    {label} → FAIL (daemon did not come up within {budget.TotalSeconds:0}s)");
+		Console.Error.WriteLine($"    {label} → FAIL (it did not answer within {budget.TotalSeconds:0}s)");
 		return false;
 	}
 
+	/// <summary>Whether this version's daemon runs already.</summary>
+	public async Task<bool> DaemonAnswersAsync() => await PingAsync() != null;
+
+	/// <summary>
+	/// Whether a daemon that does not answer is in the way of a new one. Not on Linux: a new
+	/// daemon takes over the socket, and one that we can't reach may be that of a login or a
+	/// cron job with another runtime directory.
+	/// </summary>
+	public bool DaemonBlocks() =>
+		_target.IsWindows && InstalledProcesses.Find(_target.VersionDir, InstalledProcesses.Daemon).Any();
+
+	private string DaemonAddress => TransportEndpoint.GetDaemonAddress(_target.Identity.Token, _target.Version);
+
+	/// <summary>Whether a process of this version's daemon or elevator appears within <paramref name="budget"/>.</summary>
+	public async Task<bool> ProcessStartsAsync(string name, TimeSpan budget)
+	{
+		var waited = Stopwatch.StartNew();
+		while (!InstalledProcesses.Find(_target.VersionDir, name).Any())
+		{
+			if (waited.Elapsed > budget) return false;
+			await Task.Delay(100);
+		}
+		return true;
+	}
+
+	/// <summary>Whether this version's elevator is there already.</summary>
+	public async Task<bool> ElevatorConnectedAsync() => await PingAsync() is { ElevatorVersion: not null };
+
+	/// <summary>
+	/// The elevator connects to the daemon, which then reports it: this proves both and the
+	/// connection between them.
+	/// </summary>
+	public async Task ElevatorRegisteredAsync()
+	{
+		var budget = TimeSpan.FromSeconds(30);
+		Console.WriteLine(await PingUntilAsync(budget, p => p.ElevatorVersion != null) is { } ping
+			? $"    elevator → OK (v{ping.ElevatorVersion}, registered with daemon)"
+			: $"    elevator → WARNING (did not register with the daemon within {budget.TotalSeconds:0}s)");
+	}
+
+	private async Task<PingResponse?> PingUntilAsync(TimeSpan budget, Func<PingResponse, bool> accept)
+	{
+		var waited = Stopwatch.StartNew();
+		while (true)
+		{
+			if (await PingAsync() is { } ping && accept(ping)) return ping;
+			if (waited.Elapsed > budget) return null;
+			await Task.Delay(100);
+		}
+	}
+
+	// Only at the address where a sea started here looks
+	private async Task<PingResponse?> PingAsync() =>
+		await DaemonIpc.PingAsync(DaemonAddress, timeoutMs: 1000) is { } ping
+		&& VerificationRules.DaemonReportsVersion(ping.Version, _target.Version) ? ping : null;
+
 	/// <summary>
 	/// The install ships its own <c>seashell</c> (so <c>seashell update</c>
-	/// works without a global tool). On Unix it must be executable, and the
-	/// user-profile pass links it from <c>~/.local/bin</c> next to <c>sea</c>.
+	/// works without a global tool). On Unix it must be executable.
 	/// </summary>
 	private bool VerifySeashell()
 	{
@@ -150,30 +203,33 @@ internal sealed class InstallationVerifier
 			return false;
 		}
 
-		if (OperatingSystem.IsWindows())
+		if (!OperatingSystem.IsWindows() && (File.GetUnixFileMode(path) & UnixFileMode.UserExecute) == 0)
 		{
-			Console.WriteLine("    seashell → OK");
-			return true;
+			Console.Error.WriteLine($"    seashell → FAIL (not executable: {path})");
+			return false;
 		}
+		Console.WriteLine("    seashell → OK");
+		return true;
+	}
 
-		var ok = (File.GetUnixFileMode(path) & UnixFileMode.UserExecute) != 0;
-		if (!ok) Console.Error.WriteLine($"    seashell → FAIL (not executable: {path})");
-
-		if (_target.Scope.EditUserProfilePath)
+	/// <summary>Unix: the user-profile pass links the commands from <c>~/.local/bin</c>.</summary>
+	private bool VerifyLinks()
+	{
+		if (_target.IsWindows || !_target.Scope.EditUserProfilePath) return true;
+		var ok = true;
+		foreach (var name in new[] { "sea", "seashell" })
 		{
-			var link = Path.Combine(PathEnvironment.LocalBinDir(), "seashell");
+			var link = Path.Combine(PathEnvironment.LocalBinDir(), name);
 			var linkTarget = new FileInfo(link).LinkTarget;
-			var expected = Path.Combine(SeaShellPaths.CurrentBinDir, "seashell");
-			if (linkTarget != null && string.Equals(linkTarget, expected, StringComparison.Ordinal))
-				Console.WriteLine($"    seashell → OK ({link} -> {linkTarget})");
+			var expected = Path.Combine(SeaShellPaths.CurrentBinDir, name);
+			if (string.Equals(linkTarget, expected, StringComparison.Ordinal))
+				Console.WriteLine($"    {name} → OK ({link} -> {linkTarget})");
 			else
 			{
-				Console.Error.WriteLine($"    seashell → FAIL ({link} -> {linkTarget ?? "<missing>"}, expected {expected})");
+				Console.Error.WriteLine($"    {name} → FAIL ({link} -> {linkTarget ?? "<missing>"}, expected {expected})");
 				ok = false;
 			}
 		}
-		else if (ok)
-			Console.WriteLine("    seashell → OK");
 		return ok;
 	}
 

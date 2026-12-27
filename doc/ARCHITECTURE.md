@@ -395,6 +395,25 @@ while property renames and type changes can break compatibility.
 `PingResponse` carries: `Version` (4-part), `Pid`, `UptimeSeconds`, `ActiveScripts`,
 `IdleSeconds`, `IdleTimeoutSeconds`, `ElevatorVersion`.
 
+## Install Order
+
+`InstallRunner` handles one target (user, SYSTEM or root) under that target's lock:
+
+1. **Stage:** unpack into `v{version}/bin` with an `install.pending` marker, check the files
+   and `sea --version`, register this version's tasks (their names carry the version), start
+   its daemon and wait for its answer. The active version is not touched; a failure removes
+   the new version again.
+2. **Switch** `current` in one step (`JunctionHelper`: the reparse data on Windows, `rename`
+   on Linux). From here on the install only goes forward.
+3. **Wire up:** PATH or links, schedules, file associations, elevator.
+4. **Retire** the older versions: their markers and tasks go. One that is idle is stopped
+   and removed. One in use (`VersionInUse`: a running `sea`, sessions, or a daemon that does
+   not answer) keeps running; the new daemon's hourly sweep ends and removes it later, and
+   its elevator ends itself when its daemon is gone.
+5. **Verify**, then delete `install.pending`. `update` repeats an install that still has it.
+
+`SEASHELL_INSTALL_FAULT` (`InstallFault`) makes any of these steps fail or crash, for tests.
+
 ## Handle Inheritance
 
 When spawning the daemon, `DaemonManager` prevents handle inheritance through two layers:

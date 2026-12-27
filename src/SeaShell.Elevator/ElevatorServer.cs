@@ -50,6 +50,11 @@ public sealed class ElevatorWorker
 			}
 
 			if (ct.IsCancellationRequested) break;
+			if (VersionDiscovery.IsRetired(SeaShellPaths.DataDir, typeof(ElevatorWorker).Assembly.GetName().Version!))
+			{
+				_log.Information("This version was superseded and its daemon is gone; stopping");
+				break;
+			}
 
 			_log.Information("Reconnecting in 3s...");
 			await Task.Delay(3000, ct);

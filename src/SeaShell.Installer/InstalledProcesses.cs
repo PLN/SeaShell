@@ -20,6 +20,9 @@ public static class InstalledProcesses
 	public const string Daemon = "seashell-daemon";
 	public const string Elevator = "seashell-elevator";
 
+	/// <summary>The launchers: a script, watch session or REPL that is still going on.</summary>
+	public static readonly string[] Launchers = { "sea", "seaw" };
+
 	/// <summary>
 	/// Kill every process of the given names that runs from under <paramref name="directory"/>
 	/// and wait briefly for it to go. Returns what was killed, for the log.

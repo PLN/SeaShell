@@ -3,11 +3,14 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Emit;
 using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Serilog;
 using VB = Microsoft.CodeAnalysis.VisualBasic;
 
@@ -21,6 +24,10 @@ public sealed class ScriptCompiler
 {
 	private static readonly ILogger _log = Log.ForContext<ScriptCompiler>();
 
+	/// <summary>SeaShell's own runtime, copied next to every script.</summary>
+	private static readonly string[] BundledDlls =
+		["SeaShell.Script.dll", "SeaShell.Common.dll", "MessagePack.dll", "MessagePack.Annotations.dll"];
+
 	private readonly string _cacheDir;
 	private readonly IncludeResolver _includeResolver;
 	private readonly string _scriptAssemblyPath;
@@ -30,6 +37,9 @@ public sealed class ScriptCompiler
 
 	// Track last resolved source list per script (for watch mode file list)
 	private readonly ConcurrentDictionary<string, string[]> _lastSourcesByScript = new(StringComparer.OrdinalIgnoreCase);
+
+	// Complete dirs of which ClearCache had to leave files that were in use
+	private readonly ConcurrentDictionary<string, bool> _clearedWhileInUse = new(CacheTracker.PathComparer);
 
 	// One lock object per output dir (see Compile)
 	private readonly ConcurrentDictionary<string, object> _compileLocks = new(CacheTracker.PathComparer);
@@ -110,7 +120,6 @@ public sealed class ScriptCompiler
 		try
 		{
 			resolved = _includeResolver.Resolve(scriptPath);
-			_lastSourcesByScript[scriptPath] = resolved.Sources.Select(s => s.Path).ToArray();
 			_log.Debug("Resolved {Count} source files, {NuGetCount} NuGet refs, WebApp={WebApp}",
 				resolved.Sources.Count, resolved.Directives.NuGets.Count, resolved.Directives.WebApp);
 		}
@@ -124,25 +133,42 @@ public sealed class ScriptCompiler
 		if (unsupportedNuGetDirective != null)
 			return new CompileResult { Error = unsupportedNuGetDirective };
 
+		// Read once: the key, the compile and the copy in the output dir must agree
+		var references = new List<(string Path, byte[] Image)>();
+		try
+		{
+			foreach (var path in resolved.Directives.References.Where(IsReferenceFile))
+				references.Add((path, File.ReadAllBytes(path)));
+		}
+		catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+		{
+			return new CompileResult { Error = $"//sea_ref: {ex.Message}" };
+		}
+		_lastSourcesByScript[scriptPath] =
+			[.. resolved.Sources.Select(s => s.Path), .. resolved.Directives.References.Where(Path.IsPathFullyQualified)];
+
+		// A package without a version that is not here yet has no version to put in the key
+		if (resolved.Directives.NuGets.Any(n => NuGetResolver.ResolveDirectVersion(n.PackageName, n.Version) == null)
+			&& DownloadMissingPackages(resolved.Directives.NuGets) is { } downloadError)
+			return downloadError;
+
 		// ── Check cache ─────────────────────────────────────────────────
-		// Hash includes source content, engine fingerprint, and resolved direct
-		// NuGet versions. Transitive deps are not included (immutable by convention).
+		// Hash includes source content, engine fingerprint, referenced assemblies, and
+		// resolved direct NuGet versions. Transitive deps are not included (immutable by convention).
 		// Version resolution is lightweight: explicit versions are free, versionless
 		// directives do a single directory listing in the NuGet cache (~1-2ms each).
 		var nugetVersions = resolved.Directives.NuGets
 			.Select(n => $"{n.PackageName.ToLowerInvariant()}@{NuGetResolver.ResolveDirectVersion(n.PackageName, n.Version) ?? "?"}")
 			.OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
 			.ToList();
-		var hash = CompilationCache.ComputeHash(resolved.Sources, nugetVersions);
+		var hash = CompilationCache.ComputeHash(resolved.Sources, nugetVersions, references);
 		var outputDir = Path.Combine(_cacheDir, $"{scriptName}_{hash[..8]}");
-		var dllPath = Path.Combine(outputDir, $"{scriptName}.dll");
-		var runtimeConfigPath = Path.Combine(outputDir, $"{scriptName}.runtimeconfig.json");
 
 		// Same script and inputs → same output dir. Serialize work on it: a concurrent
 		// request must not take a half-staged dir for a cache hit or race its copies.
 		// Different scripts still compile in parallel.
 		lock (_compileLocks.GetOrAdd(outputDir, _ => new object()))
-			return CompileInto(scriptPath, scriptName, language, resolved, hash, outputDir, dllPath, runtimeConfigPath);
+			return CompileInto(scriptPath, scriptName, language, resolved, references, hash, outputDir);
 	}
 
 	/// <summary>
@@ -164,7 +190,10 @@ public sealed class ScriptCompiler
 				// that blocks the move, fall back to deleting what can be deleted (marker
 				// first): the recompile that follows repairs the dir in place.
 				if (!TryMoveToTrash(dir))
-					CompilationCache.ClearDir(dir);
+				{
+					if (CompilationCache.ClearDir(dir) && Directory.Exists(dir))
+						_clearedWhileInUse[dir] = true;
+				}
 				Tracker.RecordRemoved(Path.GetFileName(dir), explicitClear: true);
 			}
 		}
@@ -261,22 +290,28 @@ public sealed class ScriptCompiler
 
 	private CompileResult CompileInto(
 		string scriptPath, string scriptName, ScriptLanguage language,
-		IncludeResolver.ResolvedScript resolved, string hash,
-		string outputDir, string dllPath, string runtimeConfigPath)
+		IncludeResolver.ResolvedScript resolved, List<(string Path, byte[] Image)> references, string hash,
+		string outputDir)
 	{
 		// Written last: dll + runtimeconfig alone do not make a usable output dir
 		// (staging, manifest and apphost follow), e.g. after a crash mid-compile.
 		var completePath = Path.Combine(outputDir, $"{scriptName}.complete");
 		var dirWasAbsent = !Directory.Exists(outputDir);
 
-		if (File.Exists(completePath)
+		// The marker holds the name of the output files when that is not the script's
+		var isComplete = File.Exists(completePath);
+		var outputName = isComplete && File.ReadAllText(completePath) is { Length: > 0 } name ? name : scriptName;
+		var dllPath = Path.Combine(outputDir, $"{outputName}.dll");
+		var runtimeConfigPath = Path.Combine(outputDir, $"{outputName}.runtimeconfig.json");
+
+		if (isComplete
 			&& File.Exists(dllPath) && File.Exists(runtimeConfigPath)
-			&& ArtifactWriter.FindDepsJson(outputDir, scriptName) != null
-			&& ArtifactWriter.FindManifest(outputDir, scriptName) != null)
+			&& ArtifactWriter.FindDepsJson(outputDir, outputName) != null
+			&& ArtifactWriter.FindManifest(outputDir, outputName) != null)
 		{
 			_log.Debug("Cache hit for {ScriptName} ({Hash})", scriptName, hash[..8]);
 			Tracker.RecordHit(Path.GetFileName(outputDir), scriptPath);
-			var cachedAppHost = AppHostWriter.FindExisting(outputDir, scriptName);
+			var cachedAppHost = AppHostWriter.FindExisting(outputDir, outputName);
 			return new CompileResult
 			{
 				Success = true,
@@ -288,8 +323,8 @@ public sealed class ScriptCompiler
 				AssemblyPath = cachedAppHost ?? dllPath,
 				DirectExe = cachedAppHost != null,
 				RuntimeConfigPath = runtimeConfigPath,
-				DepsJsonPath = ArtifactWriter.FindDepsJson(outputDir, scriptName),
-				ManifestPath = ArtifactWriter.FindManifest(outputDir, scriptName),
+				DepsJsonPath = ArtifactWriter.FindDepsJson(outputDir, outputName),
+				ManifestPath = ArtifactWriter.FindManifest(outputDir, outputName),
 				StartupHookPath = StartupHook(language, outputDir),
 			};
 		}
@@ -299,8 +334,33 @@ public sealed class ScriptCompiler
 		if (resolvedPackages == null)
 			return nugetError!; // error already logged
 
+		// //sea_ref assemblies to use. Those of the runtime, SeaShell and packages are there
+		// already and win, as they do among packages. Assembly names ignore case, on Linux too.
+		var packageFiles = resolvedPackages
+			.SelectMany(p => p.RuntimeAssets.Concat(p.NativeAssets)).Select(a => Path.GetFileName(a.FullPath))
+			.Concat(BundledDlls).ToHashSet(StringComparer.OrdinalIgnoreCase);
+		var localReferences = new List<(string FileName, byte[] Image)>();
+		foreach (var reference in references)
+		{
+			var fileName = AssemblyFileName(reference.Path, reference.Image);
+			if (localReferences.Any(r => StringComparer.OrdinalIgnoreCase.Equals(r.FileName, fileName))) continue;
+			if (packageFiles.Contains(fileName) || ArtifactWriter.IsFrameworkAssembly(fileName, resolved.Directives.WebApp))
+				_log.Warning("{ScriptName}: //sea_ref {Path} ignored, .NET, SeaShell or a package has that assembly", scriptName, reference.Path);
+			else
+				localReferences.Add((fileName, reference.Image));
+		}
+
+		// The script's own DLL goes next to them: Dapper.cs can use Dapper.dll
+		outputName = scriptName;
+		while (packageFiles.Contains($"{outputName}.dll")
+			|| localReferences.Any(r => StringComparer.OrdinalIgnoreCase.Equals(r.FileName, $"{outputName}.dll")))
+			outputName += "_script";
+		dllPath = Path.Combine(outputDir, $"{outputName}.dll");
+		runtimeConfigPath = Path.Combine(outputDir, $"{outputName}.runtimeconfig.json");
+
 		// ── Parse syntax trees ──────────────────────────────────────────
 		var trees = new List<SyntaxTree>();
+		SyntaxTree description; // of the assembly: the script's path, unless it has its own
 
 		if (language == ScriptLanguage.CSharp)
 		{
@@ -315,7 +375,7 @@ public sealed class ScriptCompiler
 				trees.AddRange(split);
 			}
 
-			// Implicit usings + AssemblyDescription
+			// Implicit usings
 			var consoleAlias = resolved.Directives.Elevate
 				&& RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
 				? "\n\t\t\t\tglobal using Console = SeaShell.SeaConsole;"
@@ -329,7 +389,6 @@ public sealed class ScriptCompiler
 				global using System.Threading;
 				global using System.Threading.Tasks;
 				global using SeaShell;{{consoleAlias}}
-				[assembly: System.Reflection.AssemblyDescription(@"{{scriptPath.Replace("\"", "\"\"")}}")]
 				// Force Sea initialization — the script assembly is always loaded first,
 				// so this module initializer is guaranteed to run before Main.
 				static class _SeaShellBoot
@@ -339,6 +398,9 @@ public sealed class ScriptCompiler
 				}
 				""";
 			trees.Add(CSharpSyntaxTree.ParseText(metaSource, parseOpts, "_SeaShellMeta.cs", Encoding.UTF8));
+			description = CSharpSyntaxTree.ParseText(
+				$"[assembly: System.Reflection.AssemblyDescription(@\"{scriptPath.Replace("\"", "\"\"")}\")]",
+				parseOpts, "_SeaShellDescription.cs", Encoding.UTF8);
 		}
 		else // VisualBasic
 		{
@@ -350,15 +412,13 @@ public sealed class ScriptCompiler
 
 			// AssemblyDescription for Mother.cs compat. No boot initializer as in C#: VB
 			// ignores <ModuleInitializer>. A startup hook does it (see StartupHook below).
-			var escapedPath = scriptPath.Replace("\"", "\"\"");
-			var metaSource = $"""
-				<Assembly: System.Reflection.AssemblyDescription("{escapedPath}")>
-				""";
-			trees.Add(VB.VisualBasicSyntaxTree.ParseText(metaSource, parseOpts, "_SeaShellMeta.vb", Encoding.UTF8));
+			description = VB.VisualBasicSyntaxTree.ParseText(
+				$"<Assembly: System.Reflection.AssemblyDescription(\"{scriptPath.Replace("\"", "\"\"")}\")>",
+				parseOpts, "_SeaShellDescription.vb", Encoding.UTF8);
 		}
 
 		// ── Collect metadata references ─────────────────────────────────
-		var refs = CollectReferences(resolved.Directives, resolvedPackages, _scriptAssemblyPath);
+		var refs = CollectReferences(resolved.Directives, localReferences, resolvedPackages, _scriptAssemblyPath);
 
 		// ── Compile ─────────────────────────────────────────────────────
 		var assemblyName = $"{scriptName}_{hash[..8]}";
@@ -400,6 +460,9 @@ public sealed class ScriptCompiler
 					optimizationLevel: OptimizationLevel.Release));
 		}
 
+		if (!HasAssemblyDescription(compilation))
+			compilation = compilation.AddSyntaxTrees(description);
+
 		_log.Debug("Compiling {AssemblyName} ({Trees} syntax trees, {Refs} references)",
 			assemblyName, trees.Count, refs.Count);
 
@@ -411,7 +474,11 @@ public sealed class ScriptCompiler
 		{
 			var errors = emitResult.Diagnostics
 				.Where(d => d.Severity == DiagnosticSeverity.Error)
-				.Select(d => d.ToString());
+				.Select(d => d.ToString())
+				.Concat(resolved.Directives.References
+					.Where(r => !IsReferenceFile(r) && (Path.IsPathFullyQualified(r)
+						|| r.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) && !ArtifactWriter.IsFrameworkAssembly(r, webApp: true)))
+					.Select(r => $"//sea_ref: file not found: {r}"));
 			var errorText = string.Join(Environment.NewLine, errors);
 			_log.Warning("Compilation failed for {ScriptName}: {ErrorCount} errors", scriptName,
 				emitResult.Diagnostics.Count(d => d.Severity == DiagnosticSeverity.Error));
@@ -426,21 +493,41 @@ public sealed class ScriptCompiler
 		// guarantees they're identical) or are locked.
 		Directory.CreateDirectory(outputDir);
 
+		// ... except in a dir left by a compile that did not finish: a file may be cut off.
+		// One that can't be replaced now keeps the dir incomplete, for the next compile to
+		// repair, unless it was in use when ClearCache emptied a complete dir.
+		var complete = true;
+		if (!dirWasAbsent && !isComplete)
+		{
+			var leftoversAreIntact = _clearedWhileInUse.TryRemove(outputDir, out _);
+			foreach (var file in Directory.GetFiles(outputDir))
+			{
+				try { File.Delete(file); }
+				catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+				{
+					if (leftoversAreIntact) continue;
+					complete = false;
+					_log.Warning("{File} is in use and may be incomplete; {ScriptName} is compiled again next time", file, scriptName);
+				}
+			}
+		}
+
 		WriteIfMissing(dllPath, ms.ToArray());
 
 		if (!File.Exists(runtimeConfigPath))
 			ArtifactWriter.WriteRuntimeConfig(runtimeConfigPath, resolved.Directives.WebApp);
 
-		var depsPath = Path.Combine(outputDir, $"{scriptName}.deps.json");
+		var depsPath = Path.Combine(outputDir, $"{outputName}.deps.json");
 		if (!File.Exists(depsPath))
-			DepsJsonWriter.Write(depsPath, assemblyName, resolvedPackages, _engineDir);
+			DepsJsonWriter.Write(depsPath, assemblyName, resolvedPackages, _engineDir,
+				localReferences.Select(r => r.FileName).ToList());
 
 		// Everything below is staged flat into one directory, so assets from
 		// different sources can claim the same filename. First staged wins.
 		var staged = new Dictionary<string, string>(CacheTracker.PathComparer);
 
 		// Copy SeaShell runtime DLLs to output dir (startup hook + transitive deps)
-		foreach (var dllName in new[] { "SeaShell.Script.dll", "SeaShell.Common.dll", "MessagePack.dll", "MessagePack.Annotations.dll" })
+		foreach (var dllName in BundledDlls)
 			StageFlat(Path.Combine(_engineDir, dllName), outputDir, staged);
 
 		// Copy NuGet package DLLs to output dir — makes the output self-contained.
@@ -461,15 +548,18 @@ public sealed class ScriptCompiler
 				StageFlat(asset.FullPath, outputDir, staged);
 		}
 
+		foreach (var (fileName, image) in localReferences)
+			WriteIfMissing(Path.Combine(outputDir, fileName), image);
+
 		// Write manifest — all the metadata the Sea class needs at runtime
-		var manifestPath = Path.Combine(outputDir, $"{scriptName}.sea.json");
+		var manifestPath = Path.Combine(outputDir, $"{outputName}.sea.json");
 		ArtifactWriter.WriteManifest(manifestPath, scriptPath, resolved, resolvedPackages);
 
 		// ── Generate apphost (best-effort) ──────────────────────────────
 		var appHostPath = AppHostWriter.Generate(
-			outputDir, $"{scriptName}.dll", resolved.Directives.Window);
+			outputDir, $"{outputName}.dll", resolved.Directives.Window);
 
-		File.WriteAllBytes(completePath, Array.Empty<byte>());
+		if (complete) File.WriteAllText(completePath, outputName == scriptName ? "" : outputName);
 		Tracker.RecordCreated(Path.GetFileName(outputDir), scriptPath, dirWasAbsent);
 
 		return new CompileResult
@@ -488,6 +578,38 @@ public sealed class ScriptCompiler
 			StartupHookPath = StartupHook(language, outputDir),
 		};
 	}
+
+	/// <summary>
+	/// A file that <c>//sea_ref</c> names. A name that was not found stays as it was written
+	/// (a framework assembly, usually) and is not looked up in the daemon's own directory.
+	/// </summary>
+	private static bool IsReferenceFile(string path) => Path.IsPathFullyQualified(path) && File.Exists(path);
+
+	/// <summary>The file name .NET looks for: that of the assembly, also when the file was renamed.</summary>
+	private static string AssemblyFileName(string path, byte[] image)
+	{
+		try
+		{
+			using var pe = new PEReader(ImmutableCollectionsMarshal.AsImmutableArray(image));
+			var metadata = pe.GetMetadataReader();
+			return metadata.GetString(metadata.GetAssemblyDefinition().Name) + ".dll";
+		}
+		catch (Exception ex) when (ex is BadImageFormatException or InvalidOperationException)
+		{
+			return Path.GetFileName(path); // the compiler reports what is wrong with it
+		}
+	}
+
+	/// <summary>The script has its own <c>[assembly: AssemblyDescription(...)]</c>, under any name.</summary>
+	private static bool HasAssemblyDescription(Compilation compilation) =>
+		compilation.SyntaxTrees.Any(t => t.GetRoot() switch
+		{
+			CompilationUnitSyntax cs => cs.AttributeLists.Count > 0,
+			VB.Syntax.CompilationUnitSyntax vb => vb.Attributes.Count > 0,
+			_ => false,
+		})
+		&& compilation.Assembly.GetAttributes().Any(a =>
+			a.AttributeClass?.ToDisplayString() == "System.Reflection.AssemblyDescriptionAttribute");
 
 	/// <summary>
 	/// What initializes <c>Sea</c> before the script's own code: C# scripts do it themselves
@@ -536,8 +658,50 @@ public sealed class ScriptCompiler
 
 	// ── References ──────────────────────────────────────────────────────
 
+	// References every script has: the framework's and SeaShell's own. Kept with what the
+	// compiler has read from them.
+	private static readonly ConcurrentDictionary<string, (DateTime Written, MetadataReference Reference)> _sharedReferences =
+		new(CacheTracker.PathComparer);
+
+	private static MetadataReference SharedReference(string path)
+	{
+		var written = File.GetLastWriteTimeUtc(path);
+		if (_sharedReferences.TryGetValue(path, out var known) && known.Written == written)
+			return known.Reference;
+		// From memory: a file kept open would be in the way of a .NET update
+		var reference = MetadataReference.CreateFromImage(File.ReadAllBytes(path), filePath: path);
+		_sharedReferences[path] = (written, reference);
+		return reference;
+	}
+
+	/// <summary>
+	/// Compile a small program and discard it, so the first script doesn't wait for the
+	/// compiler to load its references and be compiled itself.
+	/// </summary>
+	public void WarmUp()
+	{
+		try
+		{
+			var refs = CollectReferences(new DirectiveParser.DirectiveSet(), [], [], _scriptAssemblyPath);
+			var tree = CSharpSyntaxTree.ParseText("""
+				using System;
+				using System.Linq;
+				Console.WriteLine($"{string.Join(",", args.Select(a => a.Length))} {await System.Threading.Tasks.Task.FromResult(1)}");
+				""");
+			using var assembly = new MemoryStream();
+			CSharpCompilation.Create("warmup", [tree], refs,
+					new CSharpCompilationOptions(OutputKind.ConsoleApplication, optimizationLevel: OptimizationLevel.Release))
+				.Emit(assembly, options: new EmitOptions(debugInformationFormat: DebugInformationFormat.Embedded));
+		}
+		catch (Exception ex)
+		{
+			_log.Debug(ex, "Compiler warm-up failed");
+		}
+	}
+
 	private static List<MetadataReference> CollectReferences(
 		DirectiveParser.DirectiveSet directives,
+		List<(string FileName, byte[] Image)> references,
 		List<NuGetResolver.ResolvedPackage> packages,
 		string scriptAssemblyPath)
 	{
@@ -549,7 +713,7 @@ public sealed class ScriptCompiler
 		if (refDir != null)
 		{
 			foreach (var dll in Directory.GetFiles(refDir, "*.dll"))
-				refs.Add(MetadataReference.CreateFromFile(dll));
+				refs.Add(SharedReference(dll));
 		}
 		else
 		{
@@ -561,7 +725,7 @@ public sealed class ScriptCompiler
 				{
 					var name = Path.GetFileNameWithoutExtension(dll);
 					if (ArtifactWriter.IsKnownNative(name)) continue;
-					refs.Add(MetadataReference.CreateFromFile(dll));
+					refs.Add(SharedReference(dll));
 				}
 				catch { }
 			}
@@ -574,16 +738,13 @@ public sealed class ScriptCompiler
 			if (aspRefDir != null)
 			{
 				foreach (var dll in Directory.GetFiles(aspRefDir, "*.dll"))
-					refs.Add(MetadataReference.CreateFromFile(dll));
+					refs.Add(SharedReference(dll));
 			}
 		}
 
 		// Explicit //sea_ref paths
-		foreach (var refPath in directives.References)
-		{
-			if (File.Exists(refPath))
-				refs.Add(MetadataReference.CreateFromFile(refPath));
-		}
+		foreach (var (fileName, image) in references)
+			refs.Add(MetadataReference.CreateFromImage(image, filePath: fileName));
 
 		// NuGet packages — load compile DLLs via read-to-bytes (no file locks held)
 		var nugetAssemblyNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -609,10 +770,7 @@ public sealed class ScriptCompiler
 		})
 		{
 			if (File.Exists(name) && !nugetAssemblyNames.Contains(Path.GetFileName(name)))
-			{
-				var bytes = File.ReadAllBytes(name);
-				refs.Add(MetadataReference.CreateFromImage(bytes, filePath: name));
-			}
+				refs.Add(SharedReference(name));
 		}
 
 		return refs;
@@ -621,35 +779,44 @@ public sealed class ScriptCompiler
 	/// <summary>Get the source file paths from the last compilation of a script.</summary>
 	public string[] GetLastResolvedSources(string scriptPath)
 	{
-		return _lastSourcesByScript.TryGetValue(scriptPath, out var sources)
+		return _lastSourcesByScript.TryGetValue(Path.GetFullPath(scriptPath), out var sources)
 			? sources
 			: new[] { scriptPath };
 	}
 
 	// ── NuGet resolution (extracted for use before cache check) ────────
 
-	private List<NuGetResolver.ResolvedPackage>? ResolveNuGetPackages(
-		List<DirectiveParser.NuGetRef> nugets, out CompileResult? error)
+	/// <summary>Download the packages that are not in the NuGet cache. Null, or why one failed.</summary>
+	private CompileResult? DownloadMissingPackages(List<DirectiveParser.NuGetRef> nugets)
 	{
-		error = null;
 		foreach (var nuget in nugets)
 		{
 			_log.Debug("Resolving NuGet {Package} {Version}", nuget.PackageName, nuget.Version ?? "latest");
+			if (NuGetResolver.Resolve(nuget.PackageName, nuget.Version) != null) continue;
 
-			if (NuGetResolver.Resolve(nuget.PackageName, nuget.Version) == null)
+			// One download at a time per package, also when several scripts need it
+			lock (_compileLocks.GetOrAdd($"nuget:{nuget.PackageName.ToLowerInvariant()}", _ => new object()))
 			{
+				if (NuGetResolver.Resolve(nuget.PackageName, nuget.Version) != null) continue;
 				_log.Information("Downloading {Package} (not in cache)", nuget.PackageName);
 				var dl = NuGetDownloader.Download(nuget.PackageName, nuget.Version);
 				if (!dl.Success)
 				{
 					_log.Error("Download failed for {Package}: {Error}", nuget.PackageName, dl.Error);
-					error = new CompileResult { Error = dl.Error };
-					return null;
+					return new CompileResult { Error = dl.Error };
 				}
-
 				NuGetResolver.InvalidateCache();
 			}
 		}
+		return null;
+	}
+
+	private List<NuGetResolver.ResolvedPackage>? ResolveNuGetPackages(
+		List<DirectiveParser.NuGetRef> nugets, out CompileResult? error)
+	{
+		error = DownloadMissingPackages(nugets);
+		if (error != null)
+			return null;
 
 		var resolvedPackages = NuGetResolver.ResolveWithDependencies(
 			nugets.Select(n => (n.PackageName, n.Version)));
@@ -748,8 +915,7 @@ public sealed class ScriptCompiler
 			_log.Debug("Binary staging for {Name} in {OutputDir}", name, outputDir);
 
 			// Copy SeaShell runtime DLLs to staging
-			foreach (var dll in new[] { "SeaShell.Script.dll", "SeaShell.Common.dll",
-			                             "MessagePack.dll", "MessagePack.Annotations.dll" })
+			foreach (var dll in BundledDlls)
 			{
 				var src = Path.Combine(_engineDir, dll);
 				var dest = Path.Combine(outputDir, dll);

@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
 using SeaShell;
 using SeaShell.Installer;
@@ -7,15 +9,12 @@ using SeaShell.Installer;
 namespace SeaShell.Bootstrapper;
 
 /// <summary>
-/// Remove version directories this install supersedes. Which versions are
-/// candidates and what may be done to each comes from
-/// <see cref="VersionCleanupPlan"/>; this class only performs the steps.
+/// Remove the versions that this install supersedes. One that is still in use keeps running
+/// and keeps its directory; it only loses its tasks and markers, so nothing new starts from
+/// it. The new daemon's hourly sweep or a later install stops it and removes it once it is idle.
 /// </summary>
 internal sealed class OldVersionCleaner
 {
-	/// <summary>One old version's daemon, as probed over its pipe marker.</summary>
-	private readonly record struct DaemonProbe(DaemonProbeState State, int ActiveScripts);
-
 	private readonly InstallTarget _target;
 
 	public OldVersionCleaner(InstallTarget target) => _target = target;
@@ -24,64 +23,52 @@ internal sealed class OldVersionCleaner
 	{
 		RetryLeftovers();
 		var mine = System.Version.TryParse(_target.Version, out var mv) ? mv : null;
-		var uninstallable = VersionCleanupPlan.SelectOldestFirst(
-			VersionDiscovery.EnumerateVersions(_target.DataDir), mine);
-		if (uninstallable.Count == 0) return;
-
-		Console.WriteLine();
-		Console.WriteLine("  Cleaning up old versions:");
-
-		foreach (var (ver, dir) in uninstallable)
+		var older = VersionCleanupPlan.SelectOldestFirst(VersionDiscovery.EnumerateVersions(_target.DataDir), mine);
+		if (older.Count > 0)
 		{
-			Console.Write($"    v{ver}: ");
-
-			// Step a: delete daemon.path and elevator.path markers — permanent.
-			// With markers gone, BinaryDiscovery no longer returns this version
-			// and new sea invocations can't start its daemon. If cleanup aborts
-			// partway through (daemon still in use), the directory lingers until
-			// the next install pass retries.
+			Console.WriteLine();
+			Console.WriteLine("  Cleaning up old versions:");
+		}
+		foreach (var (version, dir) in older)
+		{
+			// With the markers gone BinaryDiscovery no longer returns this version
 			MarkerFile.Delete(dir, MarkerFile.DaemonPath);
 			MarkerFile.Delete(dir, MarkerFile.ElevatorPath);
 
-			// Step b: probe the daemon once and decide how far we may go.
-			var pipe = MarkerFile.Read(dir, MarkerFile.DaemonPipe);
-			var probe = await ProbeDaemonAsync(pipe);
-			var action = VersionCleanupPlan.Decide(probe.State);
-
-			if (action == VersionCleanupAction.SkipInUse)
-			{
-				Console.WriteLine($"in use ({probe.ActiveScripts} active), skipped");
-				continue;
-			}
-
-			if (action == VersionCleanupAction.StopThenRemove)
-				await DaemonIpc.StopAsync(pipe!);
-			else if (action == VersionCleanupAction.KillStaleThenRemove)
-				InstalledProcesses.Kill(dir, InstalledProcesses.Daemon); // it ignored IPC
-
-			// Step c: remove scheduled tasks registered for this version.
-			if (_target.IsWindows)
-			{
-				foreach (var marker in new[] { MarkerFile.DaemonTask, MarkerFile.ElevatorTask })
-				{
-					var taskPath = MarkerFile.Read(dir, marker);
-					if (string.IsNullOrEmpty(taskPath)) continue;
-					TaskQuery.End(taskPath);
-					TaskQuery.Delete(taskPath);
-				}
-			}
-
-			// Step d: remove the version directory as a whole, or not at all: a
-			// running script or seaw window that still executes from it keeps
-			// every file it may still load. The daemon's hourly sweep retries.
-			var (result, detail) = VersionDirRemoval.Remove(dir);
-			Console.WriteLine(result switch
-			{
-				VersionDirRemovalResult.Removed => "removed",
-				VersionDirRemovalResult.PartlyRemoved => $"partly removed ({detail})",
-				_ => $"{detail}; kept for now (removed by a later install or the daemon's sweep)",
-			});
+			var inUse = await VersionInUse.FindAsync(_target.Identity, version, dir);
+			if (inUse == null) await InstanceStopper.StopVersionAsync(_target.Identity, dir);
+			Console.WriteLine($"    v{version}: " + (inUse == null
+				? Remove(dir)
+				: $"in use ({inUse}): left running, removed later"));
+			InstallFault.At("retire");
 		}
+		if (_target.IsWindows)
+			DaemonTasks.RemoveOtherVersionTasks(_target.Identity, msg => Console.WriteLine($"    {msg}"));
+	}
+
+	/// <summary>Undo an install of this version that was not activated.</summary>
+	public async Task RemoveThisVersionAsync()
+	{
+		MarkerFile.Delete(_target.VersionDir, MarkerFile.DaemonPath);
+		MarkerFile.Delete(_target.VersionDir, MarkerFile.ElevatorPath);
+		await InstanceStopper.StopVersionAsync(_target.Identity, _target.VersionDir);
+		if (_target.IsWindows)
+			DaemonTasks.RemoveThisVersionTasks(_target.Identity, msg => Console.WriteLine($"    {msg}"));
+		if (Directory.Exists(_target.VersionDir))
+			Console.WriteLine($"    v{_target.Version}: {Remove(_target.VersionDir)}");
+	}
+
+	// The directory goes as a whole or not at all: a running script or seaw window that still
+	// executes from it keeps every file it may still load.
+	private static string Remove(string dir)
+	{
+		var (result, detail) = VersionDirRemoval.Remove(dir);
+		return result switch
+		{
+			VersionDirRemovalResult.Removed => "removed",
+			VersionDirRemovalResult.PartlyRemoved => $"partly removed ({detail})",
+			_ => $"{detail}; kept for now (removed by a later install or the daemon's sweep)",
+		};
 	}
 
 	// `.removing-` directories an earlier cleanup moved aside but could not
@@ -98,17 +85,5 @@ internal sealed class OldVersionCleaner
 				? $"  Removed {Path.GetFileName(dir)} (left by an earlier cleanup)"
 				: $"  {Path.GetFileName(dir)} (left by an earlier cleanup): {detail}; kept for now");
 		}
-	}
-
-	private static async Task<DaemonProbe> ProbeDaemonAsync(string? pipe)
-	{
-		if (string.IsNullOrEmpty(pipe)) return new DaemonProbe(DaemonProbeState.NoPipeMarker, 0);
-
-		var ping = await DaemonIpc.PingAsync(pipe);
-		// Pipe marker present but unreachable — a hung or already-gone daemon.
-		if (ping == null) return new DaemonProbe(DaemonProbeState.Unreachable, 0);
-		return ping.ActiveScripts > 0
-			? new DaemonProbe(DaemonProbeState.Busy, ping.ActiveScripts)
-			: new DaemonProbe(DaemonProbeState.Idle, 0);
 	}
 }

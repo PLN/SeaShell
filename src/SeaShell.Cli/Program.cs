@@ -1,7 +1,10 @@
 using System;
 using System.Diagnostics;
+using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using SeaShell;
 using SeaShell.Installer;
 using SeaShell.Protocol;
@@ -82,6 +85,12 @@ var daemonAddress = TransportEndpoint.GetDaemonAddress(TransportEndpoint.Current
 Action<string> log = msg => Console.WriteLine($"  {msg}");
 Action<string> logErr = msg => Console.Error.WriteLine($"  {msg}");
 
+// Windows: 'current' is not resolved for a program started through it, so assemblies that
+// load after an update come from the new version. Load our own before that; not at once,
+// as most runs are over sooner.
+if (OperatingSystem.IsWindows())
+	_ = Task.Delay(TimeSpan.FromSeconds(2)).ContinueWith(_ => LoadOwnAssemblies(typeof(Program).Assembly, []));
+
 // No arguments → REPL (console mode) or error (window mode)
 if (args.Length == 0)
 {
@@ -145,7 +154,9 @@ switch (args[0])
 		return stopped ? 0 : 1;
 
 	case "--daemon-start":
-		return DaemonManager.StartDaemon(logErr, logErr);
+		return args.Length > 1 && args[1] == "--no-task" // for the installer
+			? DaemonManager.StartDaemonProcess(logErr, logErr)
+			: DaemonManager.StartDaemon(logErr, logErr);
 
 	// ── Daemon/elevator task lifecycle ─────────────────────────────
 	case "--start":
@@ -237,6 +248,16 @@ static void WriteToEventLog(string message, EventLogEntryType type = EventLogEnt
 {
 	try { EventLog.WriteEntry("SeaShell", message, type); }
 	catch { try { EventLog.WriteEntry("Application", $"[SeaShell] {message}", type); } catch { } }
+}
+
+static void LoadOwnAssemblies(Assembly assembly, HashSet<string> seen)
+{
+	foreach (var name in assembly.GetReferencedAssemblies())
+	{
+		if (!seen.Add(name.Name!) || !File.Exists(Path.Combine(AppContext.BaseDirectory, $"{name.Name}.dll"))) continue;
+		try { LoadOwnAssemblies(Assembly.Load(name), seen); }
+		catch { } // whoever needs it reports it
+	}
 }
 
 static string FormatDuration(int totalSeconds)

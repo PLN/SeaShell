@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using MessagePack;
 
 namespace SeaShell.Ipc;
 
@@ -121,6 +122,7 @@ public static class MessageTypeMap
 // ── Launcher ↔ Script (over the script pipe) ────────────────────────────
 
 /// <summary>Launcher → Script: first message after connection. All context.</summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record ScriptInit(
 	string? ScriptPath,
 	string? StartDir,
@@ -141,24 +143,31 @@ public sealed record ScriptInit(
 );
 
 /// <summary>Launcher → Script: hot-swap — save state and shut down.</summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record ScriptReload();
 
 /// <summary>Launcher → Script: clean shutdown.</summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record ScriptStop();
 
 /// <summary>Script → Launcher: process is exiting.</summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record ScriptExit(int ExitCode, int ExitDelay, bool Restart = true);
 
 /// <summary>Script → Launcher: reload state (response to ScriptReload).</summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record ScriptState(string? Data);
 
 /// <summary>Launcher → Script: application message during execution.</summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record HostMessage(byte[] Payload, string? Topic);
 
 /// <summary>Script → Launcher: application message during execution.</summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record ScriptMessage(byte[] Payload, string? Topic);
 
 /// <summary>Script → Launcher: script requests to be recompiled and reloaded.</summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record ScriptReloadRequest(string? Reason, bool ClearCache = false);
 
 /// <summary>
@@ -166,6 +175,7 @@ public sealed record ScriptReloadRequest(string? Reason, bool ClearCache = false
 /// Stream: 0=stdout (script→CLI), 1=stderr (script→CLI), 2=stdin (bidirectional).
 /// For stdin: script sends empty Data as a read request; CLI sends back a line.
 /// </summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record ConsoleData(byte Stream, byte[] Data);
 
 /// <summary>
@@ -174,10 +184,12 @@ public sealed record ConsoleData(byte Stream, byte[] Data);
 /// Fire-and-forget ops (set title, set color, clear, etc.) have no response.
 /// Request/response ops (get title, get buffer size, read key) block until the CLI replies.
 /// </summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record ConsoleControl(byte Op, byte[] Data);
 
 // ── CLI → Daemon ────────────────────────────────────────────────────────
 
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record RunRequest(
 	string ScriptPath,
 	string[] Args,
@@ -193,6 +205,7 @@ public sealed record RunRequest(
 ///   Elevated: Elevated=true,  ProcessId set    → Elevator already spawned it, CLI just waits.
 /// Watch: if true, CLI should keep the connection open for HotSwapNotify messages.
 /// </summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record RunResponse(
 	bool Success,
 	bool Elevated,
@@ -214,6 +227,7 @@ public sealed record RunResponse(
 /// Daemon → CLI push: source file changed, here are new artifacts.
 /// CLI should swap the running process.
 /// </summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record HotSwapNotify(
 	string AssemblyPath,
 	string? DepsJsonPath,
@@ -225,8 +239,10 @@ public sealed record HotSwapNotify(
 	bool Restart = false
 );
 
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record PingRequest();
 
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record PingResponse(
 	string Version,
 	bool IsElevated,
@@ -241,29 +257,36 @@ public sealed record PingResponse(
 	int ElevatorIdleSeconds = 0
 );
 
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record StopRequest();
 
 /// <summary>CLI → Daemon: request immediate recompilation (triggered by script-initiated reload).</summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record RecompileRequest(bool ClearCache = false);
 
 /// <summary>
 /// CLI → Daemon keep-alive: a script launched from this cache output dir is still
 /// running, so the cache sweep must treat the entry as just hit.
 /// </summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record CacheTouchRequest(string OutputDir);
 
 /// <summary>Daemon → CLI: whether the dir is one of the daemon's cache entries.</summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record CacheTouchResponse(bool Known);
 
 // ── REPL protocol ───────────────────────────────────────────────────
 
 /// <summary>CLI → Daemon: start an interactive REPL session over this connection.</summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record ReplStartRequest(string[] NuGetPackages);
 
 /// <summary>Daemon → CLI: REPL session is ready.</summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record ReplStartResponse(bool Success, string? Error);
 
 /// <summary>CLI → Daemon: evaluate code in the REPL session.</summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record ReplEvalRequest(string Code);
 
 /// <summary>
@@ -273,6 +296,7 @@ public sealed record ReplEvalRequest(string Code);
 /// IsComplete indicates whether the code was a complete statement
 /// (false = needs more input, e.g., unclosed brace).
 /// </summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record ReplEvalResponse(
 	bool Success,
 	string? Result,
@@ -284,12 +308,15 @@ public sealed record ReplEvalResponse(
 // ── Attach protocol (blocked caller ↔ running script) ──────────────────
 
 /// <summary>Client → Server: initial handshake with caller's args and CWD.</summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record AttachHello(string[] Args, string WorkingDirectory);
 
 /// <summary>Bidirectional: application-level message between attach client and server.</summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record AttachMessage(byte[] Payload);
 
 /// <summary>Either side: close the attach connection.</summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record AttachClose(int ExitCode = 0);
 
 // ── Elevator → Daemon (worker registration) ─────────────────────────────
@@ -298,9 +325,11 @@ public sealed record AttachClose(int ExitCode = 0);
 /// Elevator connects to Daemon and sends this as its first message.
 /// The Daemon holds this connection and sends SpawnRequests over it.
 /// </summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record ElevatorHello(bool IsElevated, string? Version = null);
 
 /// <summary>Daemon acknowledges the Elevator registration.</summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record ElevatorAck(bool Accepted, string? Reason);
 
 // ── Daemon → Elevator (over the held connection) ────────────────────────
@@ -309,6 +338,7 @@ public sealed record ElevatorAck(bool Accepted, string? Reason);
 /// Daemon asks the Elevator to spawn an already-compiled script as an elevated process.
 /// The Elevator does no compilation — it just launches dotnet exec.
 /// </summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record SpawnRequest(
 	string AssemblyPath,
 	string? DepsJsonPath,
@@ -327,6 +357,7 @@ public sealed record SpawnRequest(
 );
 
 /// <summary>Elevator → Daemon: result of the spawn.</summary>
+[MessagePackObject(keyAsPropertyName: true)]
 public sealed record SpawnResponse(
 	bool Success,
 	int ProcessId,

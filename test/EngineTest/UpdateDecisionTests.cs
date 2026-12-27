@@ -43,6 +43,13 @@ public class UpdateDecisionTests
 	}
 
 	[Fact]
+	public void AnInstallThatWasCutOffAfterTheSwitch_IsInstalledAgain()
+	{
+		Assert.Equal(UpdateTargetAction.Install,
+			UpdateDecision.Decide(InstallPassScope.User, ScopeParts.None, Facts(MineVersion) with { Unfinished = true }, Mine, isWindows: true));
+	}
+
+	[Fact]
 	public void SomethingThatCouldNotBeSeen_IsNeverSatisfied()
 	{
 		// The non-elevated view of SYSTEM: nothing visible.

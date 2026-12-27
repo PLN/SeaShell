@@ -630,6 +630,77 @@ jobs:
           Write-Host "HKCU\Environment\Path kind: $kind"
           [System.IO.File]::AppendAllText($env:GITHUB_ENV, "USER_PATH_KIND=$kind`n")
 
+      # The new version is installed next to the active one and activated when it works.
+      # SEASHELL_INSTALL_FAULT makes the install fail at a step, or with "!" kills it there.
+      # The old version and a watch session on it must live through all of it, and the next
+      # update must finish what was cut off.
+      - name: "Install test: installs that fail or are cut off"
+
+        run: |
+          if [ -z "$MIGRATE_FROM" ]; then echo "Skipped: no previous release (see the previous step)"; exit 0; fi
+          VERSION="${{ needs.version.outputs.version }}"
+          if [ "${{ matrix.os }}" = "windows" ]; then
+            DATA="$(cygpath -u "$LOCALAPPDATA")/seashell"
+            FEED="$(cygpath -m "$(pwd)/nupkg")"
+            SYS_SEA="$(cygpath -u "$SYSTEMROOT")/System32/config/systemprofile/AppData/Local/seashell/current/bin/sea.exe"
+            POINTS="extract tasks before-switch"
+          else
+            DATA="${XDG_DATA_HOME:-$HOME/.local/share}/seashell"
+            FEED="$(pwd)/nupkg"
+            SYS_SEA=""
+            POINTS="extract daemon before-switch"
+          fi
+          SEA="$DATA/current/bin/sea"
+          fail() { echo "FAIL: $*"; echo "watch session:"; cat watch.log; exit 1; }
+          version() { "$1" --version | tr -d '\r' | sed 's/.* v//'; }
+          seen() { for i in $(seq 1 60); do grep -q "$1" watch.log && return 0; sleep 0.5; done; return 1; }
+          install() { dotnet tool exec --yes --source "$FEED" "SeaShell@$VERSION" install < /dev/null; }
+
+          rm -rf artifacts/install-faults; mkdir -p artifacts/install-faults; cd artifacts/install-faults
+          printf '//sea_watch\nConsole.WriteLine("watch A");\nwhile (!Sea.IsShuttingDown && !File.Exists("stop-watch")) await Task.Delay(100);\n' > watch.cs
+          "$SEA" watch.cs > watch.log 2>&1 < /dev/null &
+          WATCH=$!
+          # The script ends by itself on the file: killing only sea could leave it running
+          trap 'touch done stop-watch; sleep 2; kill $WATCH 2>/dev/null || true; wait $WATCH || true' EXIT
+          seen "watch A" || fail "the watch session did not start"
+
+          for point in $POINTS; do
+            echo "=== fails at: $point"
+            if SEASHELL_INSTALL_FAULT=$point install > install.log 2>&1; then cat install.log; fail "the install succeeded"; fi
+            cat install.log
+            grep -q "FAULT INJECTION: $point" install.log || fail "it failed for another reason"
+            [ "$(version "$SEA")" = "$MIGRATE_FROM" ] || fail "$MIGRATE_FROM is no longer active"
+            [ ! -e "$DATA/v$VERSION" ] || fail "v$VERSION was left behind"
+            if [ -n "$SYS_SEA" ] && MSYS_NO_PATHCONV=1 schtasks /Query /FO CSV /NH | grep "SeaShell.*$VERSION"; then fail "tasks of v$VERSION were left behind"; fi
+            kill -0 $WATCH || fail "the watch session ended"
+          done
+
+          echo "=== killed right after the switch"
+          ( while [ ! -e done ]; do [ -e "$SEA" ] || echo miss >> misses; done ) &
+          SEASHELL_INSTALL_FAULT='after-switch!' install || true
+          touch done; sleep 1
+          [ ! -e misses ] || fail "current/bin/sea was missing $(wc -l < misses) times"
+          [ "$(version "$SEA")" = "$VERSION" ] || fail "v$VERSION is not active"
+          [ -e "$DATA/v$VERSION/install.pending" ] || fail "no install.pending: the fault did not work"
+
+          if [ -n "$SYS_SEA" ]; then
+            echo "=== update finishes the user install and fails for SYSTEM"
+            if SEASHELL_INSTALL_FAULT=before-switch@system "$DATA/current/bin/seashell" update --source "$FEED"; then fail "the update succeeded"; fi
+            [ ! -e "$DATA/v$VERSION/install.pending" ] || fail "the user install is not finished"
+            [ "$(version "$SYS_SEA")" = "$MIGRATE_FROM" ] || fail "$MIGRATE_FROM is no longer active for SYSTEM"
+            [ ! -e "${SYS_SEA%/current/*}/v$VERSION" ] || fail "v$VERSION was left behind for SYSTEM"
+          fi
+
+          echo "=== update finishes the install"
+          "$DATA/current/bin/seashell" update --source "$FEED" || fail "seashell update exited $?"
+          [ ! -e "$DATA/v$VERSION/install.pending" ] || fail "still pending"
+          if [ -n "$SYS_SEA" ]; then [ "$(version "$SYS_SEA")" = "$VERSION" ] || fail "v$VERSION is not active for SYSTEM"; fi
+
+          kill -0 $WATCH || fail "the watch session ended"
+          sed -i 's/watch A/watch B/' watch.cs
+          seen "watch B" || fail "the watch session does not reload"
+          echo "OK"
+
       # Migration test, part 2: this build's bootstrapper (it carries the
       # archives) run without installing it as a tool, with no scope flags.
       # It must take the old install's scope as it finds it and record it.
@@ -759,15 +830,9 @@ jobs:
           echo "root: /var/lib/seashell/current -> $ROOT_CURRENT"
           case "$ROOT_CURRENT" in *"v$VERSION") ;; *) fail "root's install is not v$VERSION" ;; esac
 
-          sea --start || fail "sea --start exited $?"
-          STATUS=""
-          for i in $(seq 1 15); do
-            STATUS=$(sea --status 2>&1) || true
-            grep -q ", up " <<< "$STATUS" && break
-            sleep 1
-          done
+          STATUS=$(sea --status 2>&1) || true
           echo "$STATUS"
-          grep -q ", up " <<< "$STATUS" || fail "daemon not running after sea --start"
+          grep -q ", up " <<< "$STATUS" || fail "daemon not running after the install"
 
       # ── Phase 2: Functional tests ──────────────────────────────────
 

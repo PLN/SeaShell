@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Threading.Tasks;
 using SeaShell;
 using SeaShell.Installer;
@@ -63,12 +64,12 @@ internal sealed class DaemonLifecycle
 		{
 			if (!ipcOk)
 			{
-				var path = TaskQuery.FindByPrefix($"SeaShell Daemon ({Environment.UserName})");
+				var path = TaskQuery.EnumerateFolder().FirstOrDefault(p => SeaShellTaskNames.NameOf(p) == $"SeaShell Daemon ({Environment.UserName}) {_target.Version}");
 				if (path != null && TaskQuery.End(path))
 					Console.WriteLine("  daemon:   stopped (task)");
 			}
 
-			var elevPath = TaskQuery.FindByPrefix($"SeaShell Elevator ({Environment.UserName})");
+			var elevPath = TaskQuery.EnumerateFolder().FirstOrDefault(p => SeaShellTaskNames.NameOf(p) == $"SeaShell Elevator ({Environment.UserName}) {_target.Version}");
 			if (elevPath != null)
 			{
 				Console.WriteLine(TaskQuery.End(elevPath)

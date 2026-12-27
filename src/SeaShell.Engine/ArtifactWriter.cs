@@ -171,6 +171,17 @@ static class ArtifactWriter
 		return Directory.Exists(refDir) ? refDir : null;
 	}
 
+	/// <summary>Whether the .NET runtime (or ASP.NET Core) itself has an assembly with this file name.</summary>
+	public static bool IsFrameworkAssembly(string fileName, bool webApp)
+	{
+		var runtimeDir = RuntimeEnvironment.GetRuntimeDirectory();
+		if (File.Exists(Path.Combine(runtimeDir, fileName))) return true;
+		if (!webApp) return false;
+		var aspNetDir = Path.GetFullPath(Path.Combine(runtimeDir, "..", "..", "Microsoft.AspNetCore.App"));
+		return Directory.Exists(aspNetDir)
+			&& Directory.GetDirectories(aspNetDir).Any(d => File.Exists(Path.Combine(d, fileName)));
+	}
+
 	public static string GetCurrentTfm()
 	{
 		var ver = Environment.Version;

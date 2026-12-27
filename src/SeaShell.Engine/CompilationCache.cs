@@ -43,7 +43,9 @@ public static class CompilationCache
 		return ticks.ToString();
 	}
 
-	public static string ComputeHash(List<(string Path, string Source)> sources, List<string>? nugetVersions = null)
+	public static string ComputeHash(
+		List<(string Path, string Source)> sources, List<string>? nugetVersions = null,
+		IEnumerable<(string Path, byte[] Image)>? references = null)
 	{
 		using var sha = SHA256.Create();
 
@@ -68,6 +70,13 @@ public static class CompilationCache
 				var bytes = Encoding.UTF8.GetBytes(v);
 				sha.TransformBlock(bytes, 0, bytes.Length, null, 0);
 			}
+		}
+
+		// Assemblies named with //sea_ref: compiled against and copied next to the script
+		foreach (var (path, image) in references ?? [])
+		{
+			sha.TransformBlock(Encoding.UTF8.GetBytes(path), 0, Encoding.UTF8.GetByteCount(path), null, 0);
+			sha.TransformBlock(image, 0, image.Length, null, 0);
 		}
 
 		sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
@@ -107,15 +116,21 @@ public static class CompilationCache
 	/// Delete one output dir, completion marker first: when a file locked by a
 	/// running script stops the delete halfway, what remains is a cache miss
 	/// (repaired by the next compile), never a cache hit over missing files.
+	/// Returns whether the dir was complete, so that any file left in it is too.
 	/// </summary>
-	internal static void ClearDir(string dir)
+	internal static bool ClearDir(string dir)
 	{
+		var wasComplete = false;
 		try
 		{
 			foreach (var marker in Directory.GetFiles(dir, "*.complete"))
+			{
 				File.Delete(marker);
+				wasComplete = true;
+			}
 			Directory.Delete(dir, recursive: true);
 		}
 		catch { } // locked by running process — will be cleaned up on next run
+		return wasComplete;
 	}
 }

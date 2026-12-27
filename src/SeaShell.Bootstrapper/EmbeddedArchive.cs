@@ -81,6 +81,7 @@ internal static class EmbeddedArchive
 		foreach (var entry in zip.Entries)
 		{
 			if (entry.FullName.EndsWith('/')) continue;
+			if (written + unchanged == zip.Entries.Count / 2 && InstallFault.At("extract")) return false;
 			var dest = Path.Combine(binDir, entry.FullName);
 			try
 			{
@@ -118,6 +119,15 @@ internal static class EmbeddedArchive
 			Console.WriteLine("    (those processes keep their copy; the next install removes it)");
 		}
 		return true;
+	}
+
+	/// <summary>Whether <see cref="ExtractTo"/> would write anything into <paramref name="binDir"/>.</summary>
+	public static bool Differs(string rid, string binDir)
+	{
+		if (ResourceFor(rid) is not { } resourceName) return true;
+		using var stream = Assembly.GetManifestResourceStream(resourceName)!;
+		using var zip = new ZipArchive(stream, ZipArchiveMode.Read);
+		return zip.Entries.Any(e => !e.FullName.EndsWith('/') && !SameContent(e, Path.Combine(binDir, e.FullName)));
 	}
 
 	private static bool SameContent(ZipArchiveEntry entry, string path)

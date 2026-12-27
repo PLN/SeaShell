@@ -1,11 +1,13 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Serilog;
 using SeaShell.Ipc;
 using SeaShell.Protocol;
 using SeaShell.Engine;
+using SeaShell.Installer;
 
 namespace SeaShell.Daemon;
 
@@ -36,7 +38,9 @@ public sealed class DaemonServer : IAsyncDisposable
 	// ForwardDeadlineTickCount additionally covers time before this handler ran.
 	private static readonly TimeSpan ElevatorQueueTimeout = TimeSpan.FromSeconds(20);
 	private static readonly TimeSpan ElevatorReplyTimeout = TimeSpan.FromSeconds(15);
-	private TaskCompletionSource<bool>? _elevatorArrived;
+	// Completed and dropped when an elevator registers; shared by every spawn waiting for
+	// one. Only used under _elevatorLock.
+	private TaskCompletionSource? _elevatorArrived;
 	private DateTime? _elevatorConnectedTime;
 	private long _elevatorLastActivityTicks;
 
@@ -77,6 +81,8 @@ public sealed class DaemonServer : IAsyncDisposable
 
 		if (IdleTimeout > TimeSpan.Zero)
 			_log.Information("Idle timeout: {IdleTimeout}", IdleTimeout);
+
+		_ = Task.Run(_compiler.WarmUp);
 
 		// Background NuGet update check — every 8 hours
 		_ = RunUpdateLoopAsync(ct);
@@ -258,6 +264,9 @@ public sealed class DaemonServer : IAsyncDisposable
 			_elevatorVersion = hello.Version;
 			_elevatorConnectedTime = DateTime.UtcNow;
 			_elevatorLastActivityTicks = DateTime.UtcNow.Ticks;
+
+			_elevatorArrived?.TrySetResult();
+			_elevatorArrived = null;
 		}
 		finally
 		{
@@ -265,9 +274,6 @@ public sealed class DaemonServer : IAsyncDisposable
 		}
 
 		_log.Information("Elevator connected (elevated={IsElevated})", hello.IsElevated);
-
-		// Signal anyone waiting for elevator (e.g. SpawnRequest with AwaitElevatorMs)
-		_elevatorArrived?.TrySetResult(true);
 
 		// Tear down the old connection outside the lock. An exchange still running on
 		// it fails and reports MayHaveStarted; the new elevator is already usable.
@@ -338,13 +344,22 @@ public sealed class DaemonServer : IAsyncDisposable
 	}
 
 	/// <summary>
-	/// Retry removal of retired version dirs this identity left behind (see
-	/// <see cref="RetiredVersionSweeper"/>). Runs with the hourly cache sweep.
+	/// Stop the daemons of retired versions that were still in use when they were superseded
+	/// and are idle by now, and retry removal of the version dirs this identity left behind
+	/// (see <see cref="RetiredVersionSweeper"/>). Runs with the hourly cache sweep.
 	/// </summary>
-	private static void SweepRetiredVersions()
+	private static async Task SweepRetiredVersions()
 	{
 		var dataDir = SeaShellPaths.DataDir;
 		var own = System.Version.TryParse(Version, out var v) ? v : null;
+		foreach (var (version, dir) in VersionDiscovery.EnumerateVersions(dataDir))
+		{
+			if (version == own || !VersionDiscovery.IsRetired(dataDir, version)
+				|| !InstalledProcesses.Find(dir, InstalledProcesses.Daemon).Any()) continue;
+			var inUse = await VersionInUse.StopIdleDaemonsAsync(SeaShellIdentity.Current, version, dir);
+			_log.Information("Retired version v{RetiredVersion}: daemon {Outcome}", version,
+				inUse == null ? "was idle, stopped" : $"left running ({inUse})");
+		}
 		foreach (var e in RetiredVersionSweeper.Sweep(dataDir, own))
 		{
 			if (e.Outcome == RetiredVersionSweeper.Outcome.Removed)
@@ -486,6 +501,12 @@ public sealed class DaemonServer : IAsyncDisposable
 					// Recompile
 					_log.Information("Recompiling {ScriptName} ({Reason})", Path.GetFileName(request.ScriptPath), reason);
 					var recompile = _compiler.Compile(request.ScriptPath, request.Args);
+
+					// After an error, add only: it may be in a file the script did not use
+					// before, or go away when a missing file comes back
+					var sources = _compiler.GetLastResolvedSources(request.ScriptPath);
+					sourceFiles = recompile.Success ? sources : [.. sourceFiles.Union(sources)];
+					watcher.Update(sourceFiles);
 
 					if (!recompile.Success)
 					{
@@ -629,9 +650,12 @@ public sealed class DaemonServer : IAsyncDisposable
 	{
 		await _elevatorLock.WaitAsync(ct);
 		TransportStream? elevator;
+		Task? arrival = null;
 		try
 		{
 			elevator = _elevator;
+			if (elevator == null && request.AwaitElevatorMs > 0)
+				arrival = (_elevatorArrived ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
 		}
 		finally
 		{
@@ -639,23 +663,17 @@ public sealed class DaemonServer : IAsyncDisposable
 		}
 
 		// Wait for elevator to connect if requested (CLI started the elevator task)
-		if (elevator == null && request.AwaitElevatorMs > 0)
+		if (arrival != null)
 		{
 			_log.Information("Waiting up to {Ms}ms for elevator to connect...", request.AwaitElevatorMs);
-			var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-			_elevatorArrived = tcs;
 			try
 			{
-				await tcs.Task.WaitAsync(TimeSpan.FromMilliseconds(request.AwaitElevatorMs), ct);
+				await arrival.WaitAsync(TimeSpan.FromMilliseconds(request.AwaitElevatorMs), ct);
 			}
 			catch (TimeoutException)
 			{
 				_log.Warning("Elevator did not connect in time");
 				return new SpawnResponse(false, 0, "Elevator did not connect in time");
-			}
-			finally
-			{
-				_elevatorArrived = null;
 			}
 
 			// Re-acquire elevator reference

@@ -5,7 +5,6 @@ using System.IO;
 using System.IO.Pipes;
 using System.Linq;
 using System.Runtime.InteropServices;
-using System.Text.Json;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -42,31 +41,107 @@ public sealed class ScriptInvoker
 
 	// ── Compile ─────────────────────────────────────────────────────────
 
-	/// <summary>Compile a script via the daemon. Returns null on failure.</summary>
+	/// <summary>
+	/// Compile a script via the daemon at <paramref name="daemonAddress"/>, or a running one of
+	/// a newer version; starts one if needed. Returns null on failure, with the reason logged.
+	/// </summary>
 	public async Task<CompiledScript?> CompileAsync(
 		string scriptPath, string[] args, string daemonAddress,
 		CancellationToken ct = default)
 	{
-		await using var conn = await TransportClient.ConnectAsync(daemonAddress, ct: ct);
+		scriptPath = Path.GetFullPath(scriptPath); // the daemon runs in another directory
+		var (reply, error) = await RequestRunAsync(daemonAddress, scriptPath, args, clearCache: false, ct);
+		if (reply == null)
+		{
+			_log?.Invoke(error!);
+			return null;
+		}
+		await reply.Connection.DisposeAsync();
+		return reply.Compiled;
+	}
+
+	private sealed record RunReply(TransportStream Connection, string Address, CompiledScript Compiled);
+
+	/// <summary>
+	/// Have the daemon compile the script. Asks the daemon at <paramref name="lookupAddress"/>
+	/// right away, as it is nearly always there; only when it does not answer, look for one of
+	/// a newer version or start one. The reply's connection is still open (watch mode uses it).
+	/// </summary>
+	private async Task<(RunReply? Reply, string? Error)> RequestRunAsync(
+		string lookupAddress, string scriptPath, string[] args, bool clearCache, CancellationToken ct)
+	{
 		var request = new RunRequest(
 			scriptPath, args,
 			Environment.CurrentDirectory,
 			Array.Empty<string>(),
-			Environment.ProcessId);
+			Environment.ProcessId,
+			clearCache);
 
-		await conn.Channel.SendAsync(request, ct);
-		var reply = await conn.Channel.ReceiveAsync(ct);
-		if (reply == null) return null;
-
-		var response = (RunResponse)reply.Value.Message;
-		if (!response.Success)
+		var address = lookupAddress;
+		var answer = await TryRequestAsync(address, request, ct);
+		if (answer == null)
 		{
-			_log?.Invoke(response.Error ?? "Compilation failed");
-			return null;
+			address = await DaemonLauncher.EnsureRunningAsync(lookupAddress, _log, _verboseLog, ct);
+			if (address == null)
+				return (null, "Daemon failed to start");
+			answer = await TryRequestAsync(address, request, ct);
+			if (answer == null)
+				return (null, "Daemon disconnected");
 		}
 
-		return CompiledScript.FromRunResponse(response);
+		var (connection, response) = answer.Value;
+		if (CompiledScript.FromRunResponse(response) is { } compiled && response.Success)
+			return (new RunReply(connection, address, compiled), null);
+
+		await connection.DisposeAsync();
+		return (null, response.Error ?? "Compilation failed");
 	}
+
+	/// <summary>
+	/// Null when no daemon listens at the address, or it goes away or hangs without answering.
+	/// Asking again is harmless: the request only compiles.
+	/// </summary>
+	internal static async Task<(TransportStream Connection, RunResponse Response)?> TryRequestAsync(
+		string address, RunRequest request, CancellationToken ct, TimeSpan? hungCheck = null)
+	{
+		TransportStream? connection = null;
+		using var giveUp = CancellationTokenSource.CreateLinkedTokenSource(ct);
+		try
+		{
+			connection = await TransportClient.ConnectAsync(address, ct: ct);
+
+			// A compile can take minutes (downloading packages). Only a daemon that doesn't
+			// answer a ping either is given up on. A hung one may not even read the request.
+			var exchange = ExchangeAsync(connection.Channel);
+			while (await Task.WhenAny(exchange, Task.Delay(hungCheck ?? HungDaemonCheck, ct)) != exchange)
+			{
+				ct.ThrowIfCancellationRequested();
+				if (!await TransportClient.ProbeAsync(address, ct) && !exchange.IsCompleted)
+					giveUp.Cancel();
+			}
+
+			if (await exchange is RunResponse response)
+				return (connection, response);
+		}
+		catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+		{
+		}
+		catch
+		{
+			if (connection != null) await connection.DisposeAsync();
+			throw;
+		}
+		if (connection != null) await connection.DisposeAsync();
+		return null;
+
+		async Task<object?> ExchangeAsync(MessageChannel channel)
+		{
+			await channel.SendAsync(request, giveUp.Token);
+			return (await channel.ReceiveAsync(giveUp.Token))?.Message;
+		}
+	}
+
+	private static readonly TimeSpan HungDaemonCheck = TimeSpan.FromSeconds(10);
 
 	// ── Run ─────────────────────────────────────────────────────────────
 
@@ -79,6 +154,8 @@ public sealed class ScriptInvoker
 		bool windowMode = false,
 		CancellationToken ct = default)
 	{
+		scriptPath = Path.GetFullPath(scriptPath); // the daemon runs in another directory
+
 		// Pre-compilation mutex check — instant exit for blocked callers
 		ScriptMutex? mutex = null;
 		var scan = DirectiveScanner.Scan(scriptPath);
@@ -113,37 +190,13 @@ public sealed class ScriptInvoker
 		string? workingDirectory, Dictionary<string, string>? environmentVars,
 		bool windowMode, CancellationToken ct)
 	{
-		// Ensure daemon is running — address may resolve to a compatible higher version
-		var resolvedAddress = await DaemonLauncher.EnsureRunningAsync(daemonAddress, _log, _verboseLog, ct);
-		if (resolvedAddress == null)
-			return new ScriptResult(1, "", "Daemon failed to start");
-
-		// Compile via daemon — keep connection open for watch mode
-		var conn = await TransportClient.ConnectAsync(resolvedAddress, ct: ct);
-		var request = new RunRequest(
-			scriptPath, args,
-			Environment.CurrentDirectory,
-			Array.Empty<string>(),
-			Environment.ProcessId);
-
-		await conn.Channel.SendAsync(request, ct);
-		var reply = await conn.Channel.ReceiveAsync(ct);
+		var (reply, error) = await RequestRunAsync(daemonAddress, scriptPath, args, clearCache: false, ct);
 		if (reply == null)
 		{
-			await conn.DisposeAsync();
-			return new ScriptResult(1, "", "Daemon disconnected");
+			_log?.Invoke(error!);
+			return new ScriptResult(1, "", error!);
 		}
-
-		var response = (RunResponse)reply.Value.Message;
-		if (!response.Success)
-		{
-			await conn.DisposeAsync();
-			var error = response.Error ?? "Compilation failed";
-			_log?.Invoke(error);
-			return new ScriptResult(1, "", error);
-		}
-
-		var compiled = CompiledScript.FromRunResponse(response)!;
+		var (conn, resolvedAddress, compiled) = reply;
 
 		// Dispatch based on compilation flags
 		if (compiled.Elevated && RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
@@ -153,7 +206,7 @@ public sealed class ScriptInvoker
 			if (IsCurrentProcessElevated())
 				return await ExecuteDirectAsync(compiled, args, resolvedAddress, scriptPath, output, connection, workingDirectory, environmentVars, windowMode, ct, lookupAddress: daemonAddress);
 
-			return await ExecuteElevatedAsync(compiled, args, resolvedAddress, output, ct);
+			return await ExecuteElevatedAsync(compiled, args, resolvedAddress, output, connection, workingDirectory, environmentVars, ct);
 		}
 
 		if (compiled.Watch)
@@ -257,29 +310,17 @@ public sealed class ScriptInvoker
 			try
 			{
 				// Not the saved address: that daemon may have been replaced by a newer version
-				var address = await DaemonLauncher.EnsureRunningAsync(lookupAddress ?? daemonAddress, _log, _verboseLog, ct);
-				if (address == null)
-				{
-					_log?.Invoke("recompile failed: daemon failed to start");
-					return new ScriptResult(result.ExitCode, result.Stdout, result.Stderr, result.ExitDelay) { Cancelled = ct.IsCancellationRequested };
-				}
-				if (address != daemonAddress)
-					_verboseLog?.Invoke($"reload: daemon now at {address}");
-				daemonAddress = address;
-
-				await using var conn = await TransportClient.ConnectAsync(daemonAddress, ct: ct);
-				var runReq = new RunRequest(scriptPath, args, Environment.CurrentDirectory,
-					Array.Empty<string>(), Environment.ProcessId, result.ClearCache);
-				await conn.Channel.SendAsync(runReq, ct);
-				var reply = await conn.Channel.ReceiveAsync(ct);
+				var (reply, error) = await RequestRunAsync(lookupAddress ?? daemonAddress, scriptPath, args, result.ClearCache, ct);
 				if (reply != null)
 				{
-					var response = (RunResponse)reply.Value.Message;
-					if (response.Success)
-						recompiled = CompiledScript.FromRunResponse(response);
-					else
-						_log?.Invoke($"recompile failed: {response.Error}");
+					await reply.Connection.DisposeAsync();
+					if (reply.Address != daemonAddress)
+						_verboseLog?.Invoke($"reload: daemon now at {reply.Address}");
+					daemonAddress = reply.Address;
+					recompiled = reply.Compiled;
 				}
+				else
+					_log?.Invoke($"recompile failed: {error}");
 			}
 			catch { }
 
@@ -305,7 +346,8 @@ public sealed class ScriptInvoker
 
 	private async Task<ScriptResult> ExecuteElevatedAsync(
 		CompiledScript compiled, string[] args,
-		string daemonAddress, OutputMode output,
+		string daemonAddress, OutputMode output, ScriptConnection? connection,
+		string? workingDirectory, Dictionary<string, string>? environmentVars,
 		CancellationToken ct)
 	{
 		var restartCount = 0;
@@ -317,23 +359,7 @@ public sealed class ScriptInvoker
 			var sw = Stopwatch.StartNew();
 			var pipeName = $"seashell-{Guid.NewGuid():N}";
 
-			var envVars = new List<string>
-			{
-				$"SEASHELL_PIPE={pipeName}",
-				$"SEASHELL_CLI_PID={Environment.ProcessId}",
-			};
-			if (compiled.StartupHookPath != null)
-				envVars.Add($"DOTNET_STARTUP_HOOKS={compiled.StartupHookPath}");
-
-			var spawnReq = new SpawnRequest(
-				compiled.AssemblyPath,
-				compiled.DepsJsonPath,
-				compiled.RuntimeConfigPath,
-				args,
-				Environment.CurrentDirectory,
-				envVars.ToArray(),
-				Environment.ProcessId,
-				DirectExe: compiled.DirectExe);
+			var spawnReq = BuildSpawnRequest(compiled, args, pipeName, workingDirectory, environmentVars);
 
 			var spawnResult = await DaemonManager.RequestElevatedSpawnAsync(daemonAddress, spawnReq);
 
@@ -362,6 +388,8 @@ public sealed class ScriptInvoker
 				pipe.Connect(10_000);
 
 				await using var channel = new MessageChannel(pipe);
+				if (connection != null) connection.Channel = channel;
+				var captured = output == OutputMode.Capture ? new RelayedOutput() : null;
 				await channel.SendAsync(BuildScriptInit(compiled, args,
 					reloadCount: 0, launcherPid: Environment.ProcessId,
 					isConsoleEphemeral: IsConsoleEphemeral,
@@ -369,13 +397,13 @@ public sealed class ScriptInvoker
 					mutexScope: compiled.MutexScope, mutexAttach: compiled.MutexAttach,
 					log: _log), ct);
 
-				var (exitCode, _, exitDelay, scriptRestart) = await ReceiveUntilExitAsync(channel, ct);
+				var (exitCode, _, exitDelay, scriptRestart) = await ReceiveUntilExitOrStateAsync(channel, connection, reloadWriter: null, ct, captured);
 
 				// Cancelled: the elevated script cannot be terminated from here, only asked to stop
 				if (ct.IsCancellationRequested)
 				{
 					await TrySendAsync(channel, new ScriptStop());
-					return new ScriptResult(exitCode, "", "", exitDelay) { Cancelled = true };
+					return new ScriptResult(exitCode, captured?.Stdout ?? "", captured?.Stderr ?? "", exitDelay) { Cancelled = true };
 				}
 
 				// Check restart
@@ -390,7 +418,7 @@ public sealed class ScriptInvoker
 						var delaySec = Math.Min(1 << consecutiveFastExits, 8);
 						_log?.Invoke($"restarting elevated in {delaySec}s (fast exit #{consecutiveFastExits})...");
 						try { await Task.Delay(delaySec * 1000, ct); }
-						catch (OperationCanceledException) { return new ScriptResult(exitCode, "", "", exitDelay); }
+						catch (OperationCanceledException) { return new ScriptResult(exitCode, captured?.Stdout ?? "", captured?.Stderr ?? "", exitDelay) { Cancelled = true }; }
 					}
 					else
 					{
@@ -401,13 +429,45 @@ public sealed class ScriptInvoker
 					continue;
 				}
 
-				return new ScriptResult(exitCode, "", "", exitDelay);
+				return new ScriptResult(exitCode, captured?.Stdout ?? "", captured?.Stderr ?? "", exitDelay);
 			}
 			catch (Exception ex)
 			{
 				return new ScriptResult(1, "", $"Elevated script communication failed: {ex.Message}");
 			}
+			finally
+			{
+				if (connection != null) connection.Channel = null;
+			}
 		}
+	}
+
+	/// <summary>
+	/// The elevator starts the script with this. As for a direct run, the caller's variables
+	/// override the startup hook but not the script's pipe.
+	/// </summary>
+	internal static SpawnRequest BuildSpawnRequest(
+		CompiledScript compiled, string[] args, string pipeName,
+		string? workingDirectory, Dictionary<string, string>? environmentVars)
+	{
+		var env = new List<string>();
+		if (compiled.StartupHookPath != null)
+			env.Add($"DOTNET_STARTUP_HOOKS={compiled.StartupHookPath}");
+		if (environmentVars != null)
+			env.AddRange(environmentVars.Select(v => $"{v.Key}={v.Value}"));
+		env.Add($"SEASHELL_PIPE={pipeName}");
+		env.Add($"SEASHELL_CLI_PID={Environment.ProcessId}");
+
+		return new SpawnRequest(
+			compiled.AssemblyPath,
+			compiled.DepsJsonPath,
+			compiled.RuntimeConfigPath,
+			args,
+			// Absolute: the elevator runs in another directory
+			workingDirectory == null ? Environment.CurrentDirectory : Path.GetFullPath(workingDirectory),
+			env.ToArray(),
+			Environment.ProcessId,
+			DirectExe: compiled.DirectExe);
 	}
 
 	private static bool TryStartElevator() =>
@@ -635,11 +695,25 @@ public sealed class ScriptInvoker
 			return new InstanceResult(r.ExitCode, r.StandardOutput, r.StandardError, 0, false, false, null, null, Cancelled: true);
 		}
 
-		// Connect to script's pipe server
+		// Reads the manifest: while the script is starting
+		var init = BuildScriptInit(compiled, args,
+			reloadCount: reloadCount, stateBase64: stateBase64, watch: watch,
+			isConsoleEphemeral: IsConsoleEphemeral,
+			restart: restart, restartCount: restartCount,
+			mutexScope: compiled.MutexScope, mutexAttach: compiled.MutexAttach,
+			windowMode: windowMode, log: _log);
+
+		// Connect to script's pipe server. A program without one (native, self-contained) that
+		// has exited needs no more waiting for it.
 		var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+		var exitTask = script.Process.WaitForExitAsync();
 		try
 		{
-			await pipe.ConnectAsync(5000, ct);
+			using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+			var connecting = pipe.ConnectAsync(5000, connectCts.Token);
+			if (await Task.WhenAny(connecting, exitTask) == exitTask)
+				connectCts.Cancel();
+			await connecting;
 		}
 		catch (OperationCanceledException) when (ct.IsCancellationRequested)
 		{
@@ -667,12 +741,7 @@ public sealed class ScriptInvoker
 
 		try
 		{
-			await channel.SendAsync(BuildScriptInit(compiled, args,
-				reloadCount: reloadCount, stateBase64: stateBase64, watch: watch,
-				isConsoleEphemeral: IsConsoleEphemeral,
-				restart: restart, restartCount: restartCount,
-				mutexScope: compiled.MutexScope, mutexAttach: compiled.MutexAttach,
-				windowMode: windowMode, log: _log), ct);
+			await channel.SendAsync(init, ct);
 		}
 		catch (OperationCanceledException) when (ct.IsCancellationRequested)
 		{
@@ -686,7 +755,6 @@ public sealed class ScriptInvoker
 		var channelTask = ReceiveUntilExitOrStateAsync(channel, connection, reloadRequests.Writer, CancellationToken.None);
 
 		var reloadTask = reloadRequests.Reader.ReadAsync(CancellationToken.None).AsTask();
-		var exitTask = script.Process.WaitForExitAsync();
 
 		var cancelTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 		using var ctReg = ct.Register(() => cancelTcs.TrySetResult());
@@ -943,16 +1011,11 @@ public sealed class ScriptInvoker
 		{
 			try
 			{
-				var json = File.ReadAllText(compiled.ManifestPath);
-				var opts = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
-				var manifest = JsonSerializer.Deserialize<ManifestData>(json, opts);
-				if (manifest != null)
-				{
-					scriptPath = manifest.ScriptPath;
-					sources = manifest.Sources;
-					packages = manifest.Packages;
-					assemblies = manifest.Assemblies;
-				}
+				var manifest = ManifestData.Read(compiled.ManifestPath);
+				scriptPath = manifest.ScriptPath;
+				sources = manifest.Sources;
+				packages = manifest.Packages;
+				assemblies = manifest.Assemblies;
 			}
 			catch (Exception ex)
 			{
@@ -979,7 +1042,8 @@ public sealed class ScriptInvoker
 
 	private static async Task<(int exitCode, string? state, int exitDelay, bool restart)> ReceiveUntilExitOrStateAsync(
 		MessageChannel channel, ScriptConnection? connection,
-		ChannelWriter<(string?, bool)>? reloadWriter, CancellationToken ct)
+		ChannelWriter<(string?, bool)>? reloadWriter, CancellationToken ct,
+		RelayedOutput? captured = null)
 	{
 		string? state = null;
 		int exitDelay = 0;
@@ -1014,12 +1078,13 @@ public sealed class ScriptInvoker
 
 					case MessageType.ConsoleData:
 						var cd = (ConsoleData)msg.Value.Message;
-						await HandleConsoleDataAsync(channel, cd, ct);
+						if (captured == null || !captured.Add(cd))
+							await HandleConsoleDataAsync(channel, cd, ct);
 						break;
 
 					case MessageType.ConsoleControl:
 						var cc = (ConsoleControl)msg.Value.Message;
-						await HandleConsoleControlAsync(channel, cc, ct);
+						await HandleConsoleControlAsync(channel, cc, hasConsole: captured == null, ct);
 						break;
 				}
 			}
@@ -1034,13 +1099,25 @@ public sealed class ScriptInvoker
 		}
 	}
 
-	private static async Task<(int exitCode, string? state, int exitDelay, bool restart)> ReceiveUntilExitAsync(
-		MessageChannel channel, CancellationToken ct)
-	{
-		return await ReceiveUntilExitOrStateAsync(channel, null, null, ct);
-	}
-
 	// ── Console proxy (CLI side) ────────────────────────────────────────
+
+	/// <summary>Output of an elevated script whose run is captured (Host) instead of shown.</summary>
+	internal sealed class RelayedOutput
+	{
+		private readonly System.Text.StringBuilder _stdout = new();
+		private readonly System.Text.StringBuilder _stderr = new();
+
+		public string Stdout => _stdout.ToString();
+		public string Stderr => _stderr.ToString();
+
+		/// <summary>False when the message is not output (a request for a line of input).</summary>
+		public bool Add(ConsoleData cd)
+		{
+			if (cd.Stream > 1) return false;
+			(cd.Stream == 0 ? _stdout : _stderr).Append(System.Text.Encoding.UTF8.GetString(cd.Data));
+			return true;
+		}
+	}
 
 	/// <summary>Handle ConsoleData from elevated script: stdout, stderr, stdin request.</summary>
 	private static async Task HandleConsoleDataAsync(MessageChannel channel, ConsoleData cd, CancellationToken ct)
@@ -1061,13 +1138,18 @@ public sealed class ScriptInvoker
 		}
 	}
 
-	/// <summary>Handle ConsoleControl from elevated script: execute console ops on the real terminal.</summary>
-	private static async Task HandleConsoleControlAsync(MessageChannel channel, ConsoleControl cc, CancellationToken ct)
+	/// <summary>
+	/// Handle ConsoleControl from elevated script: execute console ops on the real terminal.
+	/// Without <paramref name="hasConsole"/> (a captured run) they are answered but not
+	/// executed: the host's own console is not the script's.
+	/// </summary>
+	private static async Task HandleConsoleControlAsync(MessageChannel channel, ConsoleControl cc, bool hasConsole, CancellationToken ct)
 	{
 		byte[]? response = null;
 
 		try
 		{
+			if (!hasConsole) throw new IOException("Output is captured");
 			switch (cc.Op)
 			{
 				// ── Fire-and-forget ops ──

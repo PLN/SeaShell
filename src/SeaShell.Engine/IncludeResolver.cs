@@ -116,7 +116,7 @@ public sealed class IncludeResolver
 		// the global search paths for this script and its includes.
 		foreach (var dir in directives.IncludeDirs)
 		{
-			var expanded = Path.GetFullPath(dir);
+			var expanded = Path.GetFullPath(dir, scriptDir);
 			if (Directory.Exists(expanded) && !_searchPaths.Contains(expanded))
 				scriptIncludeDirs.Add(expanded);
 		}
@@ -145,8 +145,11 @@ public sealed class IncludeResolver
 		}
 		foreach (var r in directives.References)
 		{
-			if (!aggregated.References.Contains(r))
-				aggregated.References.Add(r);
+			// Found where includes are. Otherwise a framework assembly by name, or missing.
+			var reference = FindInclude(r, scriptDir, scriptIncludeDirs)
+				?? (Path.GetFileName(r) == r ? r : Path.GetFullPath(r, scriptDir));
+			if (!aggregated.References.Contains(reference))
+				aggregated.References.Add(reference);
 		}
 		foreach (var d in directives.IncludeDirs)
 		{

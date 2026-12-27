@@ -22,8 +22,10 @@ public static class DepsJsonWriter
 		string outputPath,
 		string assemblyName,
 		List<NuGetResolver.ResolvedPackage> packages,
-		string engineDir)
+		string engineDir,
+		IReadOnlyCollection<string>? referencedDlls = null)
 	{
+		const string ReferencesLibrary = "SeaShell.References/1.0.0";
 		var tfmName = $".NETCoreApp,Version=v{Environment.Version.Major}.{Environment.Version.Minor}";
 
 		// Read actual versions from bundled DLLs (avoids hardcoding)
@@ -101,6 +103,10 @@ public static class DepsJsonWriter
 			targets[$"{pkg.Name}/{pkg.Version}"] = entry;
 		}
 
+		// Assemblies named with //sea_ref, copied to the output dir like the rest
+		if (referencedDlls is { Count: > 0 })
+			targets[ReferencesLibrary] = new { runtime = referencedDlls.ToDictionary(f => f, _ => (object)new { }) };
+
 		// Build libraries entries
 		var libraries = new Dictionary<string, object>();
 
@@ -134,6 +140,9 @@ public static class DepsJsonWriter
 				sha512 = ""
 			};
 		}
+
+		if (referencedDlls is { Count: > 0 })
+			libraries[ReferencesLibrary] = new { type = "project", serviceable = false, sha512 = "" };
 
 		var depsJson = new
 		{

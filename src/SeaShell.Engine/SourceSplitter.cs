@@ -40,7 +40,8 @@ static class SourceSplitter
 
 		// Each tree gets the whole source with the other kind of member blanked out, so
 		// everything keeps its line and column: compile errors and the line numbers in
-		// stack traces refer to the file as written. Usings stay in both trees.
+		// stack traces refer to the file as written. Usings stay in both trees, attributes
+		// ([assembly: ...]) go with the types.
 		var source = tree.GetText();
 		var statements = members.Where(m => m is GlobalStatementSyntax);
 		var others = members.Where(m => m is not GlobalStatementSyntax);
@@ -48,7 +49,7 @@ static class SourceSplitter
 
 		// The types get a path of their own (a `file` type needs a file with a unique
 		// path), mapped back to the script's
-		var typesSource = $"#line 1 \"{path}\"\n" + Blank(source, statements.Concat(attributes));
+		var typesSource = $"#line 1 \"{path}\"\n" + Blank(source, statements);
 		if (path.Contains('"')) typesSource = typesSource[(typesSource.IndexOf('\n') + 1)..];
 
 		return new List<SyntaxTree>

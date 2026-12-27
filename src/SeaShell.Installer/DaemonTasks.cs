@@ -77,9 +77,9 @@ public static class DaemonTasks
 		var daemonTaskStopped = false;
 		if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
 		{
-			elevatorStopped = EndIfRunning(ElevatorTaskPath);
+			elevatorStopped = TaskQuery.End(ElevatorTaskPath);
 			if (!daemonStopped)
-				daemonTaskStopped = EndIfRunning(DaemonTaskPath);
+				daemonTaskStopped = TaskQuery.End(DaemonTaskPath);
 		}
 
 		log?.Invoke(daemonStopped ? "daemon:   stopped"
@@ -106,7 +106,6 @@ public static class DaemonTasks
 	public static int InstallDaemon(SeaShellIdentity target, Action<string>? log = null)
 	{
 		if (!RequireWindows(log)) return 1;
-		CleanupOldTasks(target, "Daemon", log);
 		var binary = BinaryDiscovery.FindDaemon(Version, target.DataDir, log);
 		if (binary == null) { log?.Invoke("could not find seashell-daemon"); return 1; }
 		var (command, arguments) = BuildLaunch(binary);
@@ -127,7 +126,6 @@ public static class DaemonTasks
 	public static int InstallElevator(SeaShellIdentity target, Action<string>? log = null)
 	{
 		if (!RequireWindows(log)) return 1;
-		CleanupOldTasks(target, "Elevator", log);
 		var binary = BinaryDiscovery.FindElevator(Version, target.DataDir, log);
 		if (binary == null) { log?.Invoke("could not find seashell-elevator"); return 1; }
 		var (command, arguments) = BuildLaunch(binary);
@@ -170,7 +168,6 @@ public static class DaemonTasks
 	public static int InstallSystemDaemon(SeaShellIdentity target, Action<string>? log = null)
 	{
 		if (!RequireWindows(log)) return 1;
-		CleanupOldTasks(target, "Daemon", log);
 		var binary = BinaryDiscovery.FindDaemon(Version, target.DataDir, log);
 		if (binary == null) { log?.Invoke("could not find seashell-daemon"); return 1; }
 		var (command, arguments) = BuildLaunch(binary);
@@ -197,29 +194,30 @@ public static class DaemonTasks
 	}
 
 	/// <summary>
-	/// Remove old versioned tasks for a target identity. Tasks are named
-	/// <c>SeaShell {component} ({displayName}) {version}</c>; on update the prior
-	/// version's task would otherwise linger. The display-name prefix matches
-	/// pre-0.6.0 task names too (same format), so upgrade cleans them up.
-	/// Called from InstallDaemon/InstallElevator/InstallSystemDaemon.
+	/// Remove the daemon and elevator tasks of a target's other versions, once this version
+	/// is active. Their processes run on: those of an idle version were stopped before, a busy
+	/// one is left alone and must only not start again. Matches pre-0.6.0 names too.
 	/// </summary>
-	private static void CleanupOldTasks(SeaShellIdentity target, string component, Action<string>? log)
+	public static void RemoveOtherVersionTasks(SeaShellIdentity target, Action<string>? log) =>
+		RemoveTasks(target, ofThisVersion: false, log);
+
+	/// <summary>Remove this version's daemon and elevator tasks: it was not activated.</summary>
+	public static void RemoveThisVersionTasks(SeaShellIdentity target, Action<string>? log) =>
+		RemoveTasks(target, ofThisVersion: true, log);
+
+	private static void RemoveTasks(SeaShellIdentity target, bool ofThisVersion, Action<string>? log)
 	{
-		var prefix = $"SeaShell {component} ({target.DisplayName})";
-		var currentName = $"{prefix} {Version}";
-
-		foreach (var path in TaskQuery.EnumerateFolder())
+		foreach (var path in TaskQuery.EnumerateFolder().ToList())
 		{
-			var name = path.StartsWith(TaskQuery.Folder, StringComparison.Ordinal)
-				? path[TaskQuery.Folder.Length..]
-				: Path.GetFileName(path);
-
-			if (!name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
-			if (name.Equals(currentName, StringComparison.OrdinalIgnoreCase)) continue;
-
-			TaskQuery.End(path);
-			if (TaskQuery.Delete(path))
-				log?.Invoke($"Removed old task: {name}");
+			var name = SeaShellTaskNames.NameOf(path);
+			foreach (var component in new[] { "Daemon", "Elevator" })
+			{
+				var prefix = $"SeaShell {component} ({target.DisplayName})";
+				if (!name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+				if (name.Equals($"{prefix} {Version}", StringComparison.OrdinalIgnoreCase) != ofThisVersion) continue;
+				if (TaskQuery.Delete(path))
+					log?.Invoke($"Removed task: {name}");
+			}
 		}
 	}
 
@@ -325,14 +323,6 @@ public static class DaemonTasks
 		}
 		log?.Invoke($"Starting {taskPath}: failed");
 		return false;
-	}
-
-	private static bool EndIfRunning(string taskPath)
-	{
-		var state = TaskQuery.QueryState(taskPath);
-		if (state == null) return false;
-		if (!state.Equals("Running", StringComparison.OrdinalIgnoreCase)) return false;
-		return TaskQuery.End(taskPath);
 	}
 
 	// ── Task XML ───────────────────────────────────────────────────────

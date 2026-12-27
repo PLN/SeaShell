@@ -1,4 +1,6 @@
 using System;
+using System.Linq;
+using System.Xml.Linq;
 using Xunit;
 using SeaShell.Invoker;
 using static SeaShell.Invoker.ScriptScheduler;
@@ -214,5 +216,22 @@ public class ScriptSchedulerTests
 		var spec = new ScheduleSpec(ScheduleKind.Weekly, 8, 0,
 			new[] { DayOfWeek.Monday, DayOfWeek.Friday });
 		Assert.Equal("weekly on mon,fri at 08:00", ScriptScheduler.FormatSpec(spec));
+	}
+
+	// Unscheduling job.cs also removed job-daily.cs
+	[Theory]
+	[InlineData("0 3 * * * cd /s && /b/sea /s/job.cs # seashell:job", true)]
+	[InlineData("0 3 * * * cd /s && /b/sea /s/job-daily.cs # seashell:job-daily", false)]
+	public void CrontabTag_MatchesTheWholeName(string line, bool expected) =>
+		Assert.Equal(expected, ScriptScheduler.HasTag(line, "# seashell:job"));
+
+	// Task Scheduler hands the arguments over as one command line
+	[Theory]
+	[InlineData(@"C:\My Scripts\a b.cs", "\"C:\\My Scripts\\a b.cs\"")]
+	[InlineData(@"C:\Scripts\ab.cs", @"C:\Scripts\ab.cs")]
+	public void TaskXml_QuotesAScriptPathWithSpaces(string script, string expected)
+	{
+		var xml = XDocument.Parse(BuildScriptTaskXml("seaw.exe", script, @"C:\", new ScheduleSpec(ScheduleKind.Daily)));
+		Assert.Equal(expected, xml.Descendants().Single(e => e.Name.LocalName == "Arguments").Value);
 	}
 }

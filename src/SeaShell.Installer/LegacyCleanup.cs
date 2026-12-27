@@ -85,6 +85,16 @@ public static class LegacyCleanup
 	}
 
 	/// <summary>
+	/// Whether <paramref name="dataDir"/> has the pre-0.5.0 layout and no newer install: its
+	/// processes have to go before its directories can. Next to a working install such
+	/// directories are just leftovers.
+	/// </summary>
+	public static bool HasOnlyFlatLayout(string dataDir) =>
+		VersionDiscovery.GetCurrentVersion(dataDir) == null
+		&& (File.Exists(Path.Combine(dataDir, LegacyJsonFile))
+			|| LegacyDirectories.Any(d => Directory.Exists(Path.Combine(dataDir, d)) && !IsReparsePoint(Path.Combine(dataDir, d))));
+
+	/// <summary>
 	/// Whether <paramref name="root"/> holds a pre-0.5.0 "common install". Unlike a user's
 	/// data directory it isn't SeaShell's alone, so directory names prove nothing: the
 	/// install's manifest or its launcher must be there. A redirected root (junction) is

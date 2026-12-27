@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using SeaShell;
@@ -61,5 +62,45 @@ internal static class InstanceStopper
 
 		// 4. Brief pause so Windows releases file locks before cleanup.
 		await Task.Delay(500);
+	}
+
+	/// <summary>
+	/// Stop the daemon and elevator of one version directory, whatever they are doing.
+	/// Nothing outside that directory is touched.
+	/// </summary>
+	public static async Task StopVersionAsync(SeaShellIdentity identity, string versionDir)
+	{
+		if (VersionDiscovery.ParseVersionDir(Path.GetFileName(versionDir)) is { } version)
+			await VersionInUse.StopDaemonsAsync(identity, version, versionDir);
+
+		// The elevator has no stop request of its own; the task engine ends an elevated one
+		if (MarkerFile.Read(versionDir, MarkerFile.ElevatorTask) is { Length: > 0 } elevatorTask)
+			TaskQuery.End(elevatorTask);
+
+		if (!Running(versionDir)) return;
+		if (!await GoneAsync(versionDir, TimeSpan.FromSeconds(3)))
+		{
+			// The only way to end a hung SYSTEM daemon: an administrator can't kill it
+			if (MarkerFile.Read(versionDir, MarkerFile.DaemonTask) is { Length: > 0 } daemonTask && TaskQuery.End(daemonTask))
+				await GoneAsync(versionDir, TimeSpan.FromSeconds(2));
+			foreach (var process in InstalledProcesses.Kill(versionDir, InstalledProcesses.Daemon, InstalledProcesses.Elevator))
+				Console.WriteLine($"  Ended {process}: it did not stop when asked");
+		}
+		// Windows keeps the files of a process locked for a moment after it is gone
+		if (OperatingSystem.IsWindows()) await Task.Delay(500);
+	}
+
+	private static bool Running(string versionDir) =>
+		InstalledProcesses.Find(versionDir, InstalledProcesses.Daemon, InstalledProcesses.Elevator).Any();
+
+	private static async Task<bool> GoneAsync(string versionDir, TimeSpan budget)
+	{
+		var waited = Stopwatch.StartNew();
+		while (Running(versionDir))
+		{
+			if (waited.Elapsed > budget) return false;
+			await Task.Delay(100);
+		}
+		return true;
 	}
 }

@@ -143,11 +143,7 @@ internal sealed class InstallCommand
 			var userTarget = _target.WithIdentity(SeaShellIdentity.Current);
 			var outcome = await new InstallRunner(userTarget, _options, PassOptions(plan.RegisterElevator)).RunAsync();
 			AddUserPass(summary, outcome, plan.RegisterElevator);
-			if (outcome.Result == PassResult.Failed) break; // as before: no SYSTEM pass after a failed user pass
-
-			if (outcome.Result == PassResult.Installed && outcome.ElevatorRegistered
-				&& InstallAllPlanner.ShouldStartUserServiceChain(outcome.SkippedNewerVersion))
-				await StartUserServiceChainAsync(userTarget);
+			if (outcome.Result == PassResult.Failed) break; // no SYSTEM pass after a failed user pass
 		}
 		return resolution;
 	}
@@ -194,50 +190,6 @@ internal sealed class InstallCommand
 		}
 		Console.WriteLine("  No elevation needed; nothing was changed.");
 		return true;
-	}
-
-	// We're elevated and both tasks are registered — bring the whole chain up
-	// now: daemon first, then the elevator (it connects TO the daemon,
-	// retrying every 3s, so order only affects latency).
-	private static async Task StartUserServiceChainAsync(InstallTarget userTarget)
-	{
-		Console.WriteLine();
-		Console.WriteLine("  Starting daemon...");
-		if (!DaemonTasks.TryRunDaemonTask())
-			Console.WriteLine("  WARNING: could not start the daemon task");
-		else if (await new InstallationVerifier(userTarget).DaemonLiveAsync("daemon"))
-		{
-			Console.WriteLine("  Starting elevator...");
-			if (!DaemonTasks.TryRunElevatorTask())
-				Console.WriteLine("  WARNING: could not start the elevator task");
-			else
-				await VerifyElevatorRegisteredAsync(userTarget);
-		}
-	}
-
-	// After starting the elevator task: the elevator connects to the daemon and
-	// registers; the daemon then reports its version in PingResponse — one check
-	// proving daemon up + elevator up + handshake complete.
-	private static async Task<bool> VerifyElevatorRegisteredAsync(InstallTarget target)
-	{
-		var budget = TimeSpan.FromSeconds(30);
-		var waited = Stopwatch.StartNew();
-		while (waited.Elapsed < budget)
-		{
-			var pipe = MarkerFile.Read(target.VersionDir, MarkerFile.DaemonPipe);
-			if (!string.IsNullOrEmpty(pipe))
-			{
-				var ping = await DaemonIpc.PingAsync(pipe, timeoutMs: 1000);
-				if (ping?.ElevatorVersion != null)
-				{
-					Console.WriteLine($"    elevator → OK (v{ping.ElevatorVersion}, registered with daemon)");
-					return true;
-				}
-			}
-			await Task.Delay(100);
-		}
-		Console.WriteLine($"    elevator → WARNING (did not register with the daemon within {budget.TotalSeconds:0}s)");
-		return false;
 	}
 
 	// ── Linux ──────────────────────────────────────────────────────────
@@ -325,13 +277,14 @@ internal sealed class InstallCommand
 
 		if (resolution.LeftBehind != ScopeParts.None)
 		{
-			Console.WriteLine("  NOTE: --user records a user-only scope. Left in place, and no longer updated:");
+			Console.WriteLine("  NOTE: --user records a user-only scope. Left in place, and no longer updated by 'seashell update':");
 			if ((resolution.LeftBehind & ScopeParts.Elevator) != 0)
 				Console.WriteLine($"    elevator  remove from an elevated prompt: schtasks /Delete /TN \"{CurrentElevatorTaskPath()}\" /F");
 			if ((resolution.LeftBehind & ScopeParts.System) != 0)
 				Console.WriteLine(_target.IsWindows
 					? "    system    remove from an elevated prompt: seashell uninstall --system"
 					: "    root      remove with: sudo env \"PATH=$PATH\" seashell uninstall");
+			Console.WriteLine("    Automatic updates that were on for these stay on; 'seashell update --auto off' turns off all.");
 			Console.WriteLine();
 		}
 

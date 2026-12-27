@@ -38,6 +38,8 @@ internal sealed class QuietRun
 	{
 		_out = Console.Out;
 		_err = Console.Error;
+		// Load it now: an update switches the directory it comes from
+		if (OperatingSystem.IsWindows()) _ = typeof(EventLog).Assembly.FullName;
 		var synced = TextWriter.Synchronized(_buffer);
 		Console.SetOut(synced);
 		Console.SetError(synced);

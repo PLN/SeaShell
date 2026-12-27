@@ -20,6 +20,19 @@ public class LegacyCleanupTests : IDisposable
 		try { Directory.Delete(_dataDir, recursive: true); } catch { }
 	}
 
+	// Only then does an install stop everything first; a working install keeps running
+	[Fact]
+	public void HasOnlyFlatLayout_NotForAWorkingInstallWithLeftovers()
+	{
+		Assert.False(SeaShell.Installer.LegacyCleanup.HasOnlyFlatLayout(_dataDir));
+		Directory.CreateDirectory(Path.Combine(_dataDir, "daemon"));
+		Assert.True(SeaShell.Installer.LegacyCleanup.HasOnlyFlatLayout(_dataDir));
+
+		var version = Directory.CreateDirectory(Path.Combine(_dataDir, "v0.6.3.1")).FullName;
+		SeaShell.JunctionHelper.CreateOrUpdate(Path.Combine(_dataDir, "current"), version);
+		Assert.False(SeaShell.Installer.LegacyCleanup.HasOnlyFlatLayout(_dataDir));
+	}
+
 	[Fact]
 	public void Sweep_RemovesPre050LegacyDirs()
 	{

@@ -160,12 +160,4 @@ public static class InstallAllPlanner
 			RootPassOnly = false,
 		};
 	}
-
-	/// <summary>
-	/// After a successful user pass, bring the daemon + elevator up. A pass
-	/// that installed nothing because a newer version is already active must
-	/// not start this bootstrapper's binaries over the running newer install.
-	/// </summary>
-	public static bool ShouldStartUserServiceChain(bool userPassSkippedNewerVersion) =>
-		!userPassSkippedNewerVersion;
 }

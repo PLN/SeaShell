@@ -210,6 +210,7 @@ internal sealed class UninstallRunner
 
 	private void RemoveFiles()
 	{
+		JunctionHelper.RemoveTemporaries(_target.CurrentDir);
 		if (Directory.Exists(_target.CurrentDir) || JunctionHelper.IsJunction(_target.CurrentDir))
 		{
 			try

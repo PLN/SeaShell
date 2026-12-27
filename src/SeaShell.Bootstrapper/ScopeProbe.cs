@@ -52,7 +52,7 @@ internal static class ScopeProbe
 	// existing one is denied, which is Unknown.
 	private static PartPresence DetectWindowsSystem()
 	{
-		if (SystemEndpointVersion() != null) return PartPresence.Present;
+		if (SystemEndpointVersions().Count > 0) return PartPresence.Present;
 		if (SystemTaskVersion(out _)) return PartPresence.Present;
 
 		var sysDataDir = SeaShellIdentity.LocalSystem.DataDir;
@@ -83,31 +83,33 @@ internal static class ScopeProbe
 		catch { return PartPresence.Unknown; }
 	}
 
-	/// <summary>Version of a live SYSTEM daemon endpoint (any version), or null.</summary>
-	public static Version? SystemEndpointVersion()
+	/// <summary>
+	/// Versions of the live SYSTEM daemon endpoints. More than one when the superseded version
+	/// is still in use, or when an install was cut off with its new daemon already running.
+	/// </summary>
+	public static IReadOnlyList<Version> SystemEndpointVersions()
 	{
-		if (!OperatingSystem.IsWindows()) return null;
+		if (!OperatingSystem.IsWindows()) return Array.Empty<Version>();
 		var sys = SeaShellIdentity.LocalSystem;
-		foreach (var ep in TransportEndpoint.EnumerateAllSeashellEndpoints())
-		{
-			if (ep.IsElevator || !sys.Matches(ep.Identity)) continue;
-			return Version.TryParse(ep.Version, out var v) ? v : new Version(0, 0);
-		}
-		return null;
+		return TransportEndpoint.EnumerateAllSeashellEndpoints()
+			.Where(ep => !ep.IsElevator && sys.Matches(ep.Identity))
+			.Select(ep => Version.TryParse(ep.Version, out var v) ? v : new Version(0, 0))
+			.ToList();
 	}
 
 	/// <summary>
 	/// A SYSTEM daemon task is visible in <c>\SeaShell\</c>. Its name carries
-	/// the version it was registered for (null for a pre-0.6.0 name).
+	/// the version it was registered for (null for a pre-0.6.0 name). The lowest one when an
+	/// install was cut off before it removed the superseded task.
 	/// </summary>
 	public static bool SystemTaskVersion(out Version? version)
 	{
-		version = null;
-		var path = TaskQuery.EnumerateFolder()
-			.FirstOrDefault(p => SeaShellTaskNames.NameOf(p).StartsWith(SystemDaemonTaskPrefix, StringComparison.OrdinalIgnoreCase));
-		if (path == null) return false;
-		version = TaskQuery.ParseVersionSuffix(path);
-		return true;
+		var tasks = TaskQuery.EnumerateFolder()
+			.Where(p => SeaShellTaskNames.NameOf(p).StartsWith(SystemDaemonTaskPrefix, StringComparison.OrdinalIgnoreCase))
+			.Select(TaskQuery.ParseVersionSuffix)
+			.ToList();
+		version = tasks.Min();
+		return tasks.Count > 0;
 	}
 
 	/// <summary>
@@ -135,6 +137,7 @@ internal static class ScopeProbe
 		return new TargetFacts
 		{
 			ActiveVersion = active,
+			Unfinished = MarkerFile.Exists(versionDir, MarkerFile.InstallPending),
 			Daemon = MarkedBinaryExists(versionDir, MarkerFile.DaemonPath),
 			Binaries = UpdateDecision.BinariesComplete(expectedFiles, relative =>
 			{
@@ -158,7 +161,8 @@ internal static class ScopeProbe
 	/// </summary>
 	public static TargetFacts SystemFactsWithoutElevation()
 	{
-		var endpoint = SystemEndpointVersion();
+		// The lowest: an unfinished install must not look finished
+		var endpoint = SystemEndpointVersions().Min();
 		SystemTaskVersion(out var taskVersion);
 		return TargetFacts.SystemSeenWithoutElevation(
 			endpoint != null && endpoint != new Version(0, 0) ? endpoint : null, taskVersion);

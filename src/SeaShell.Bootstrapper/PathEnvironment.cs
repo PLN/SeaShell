@@ -63,8 +63,8 @@ internal static class PathEnvironment
 				var linkTarget = Path.Combine(pathDir, name);
 				try
 				{
-					if (File.Exists(link) || IsDanglingSymlink(link)) File.Delete(link);
-					File.CreateSymbolicLink(link, linkTarget);
+					if (new FileInfo(link).LinkTarget == linkTarget) continue;
+					JunctionHelper.ReplaceSymlink(link, linkTarget, directory: false);
 					Console.WriteLine($"  Symlinked {name} -> {link}");
 				}
 				catch (Exception ex) { Console.Error.WriteLine($"  Warning: {name} symlink failed: {ex.Message}"); }

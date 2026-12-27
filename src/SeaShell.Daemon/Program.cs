@@ -8,6 +8,16 @@ using SeaShell.Ipc;
 using SeaShell.Protocol;
 using SeaShell.Daemon;
 
+// ── Own session ─────────────────────────────────────────────────────────
+
+// The first sea or the installer starts us: closing its terminal, the end of its sudo or a
+// Ctrl+C meant for its script must not end the daemon. This fails, as it should, for a daemon
+// started from a shell prompt or by a service manager.
+if (!OperatingSystem.IsWindows()) _ = SetSid();
+
+[DllImport("libc", EntryPoint = "setsid")]
+static extern int SetSid();
+
 // ── Logging ─────────────────────────────────────────────────────────────
 
 // Console logging: opt-in via env var or --console flag.

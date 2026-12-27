@@ -28,12 +28,10 @@ public sealed class ScriptHost
 {
 	private readonly ScriptInvoker _invoker;
 	private readonly string _daemonAddress;
-	private readonly Action<string>? _log;
 
 	/// <param name="log">Optional log callback for daemon/execution progress messages.</param>
 	public ScriptHost(Action<string>? log = null)
 	{
-		_log = log;
 		_invoker = new ScriptInvoker(log);
 		_daemonAddress = TransportEndpoint.GetDaemonAddress(TransportEndpoint.CurrentUserIdentity, TransportEndpoint.CurrentVersion);
 	}
@@ -47,16 +45,8 @@ public sealed class ScriptHost
 	/// a newer version.
 	/// </summary>
 	public async Task<CompiledScript?> CompileAsync(
-		string scriptPath, string[]? args = null, CancellationToken ct = default)
-	{
-		var address = await DaemonLauncher.EnsureRunningAsync(_daemonAddress, _log, ct: ct);
-		if (address == null)
-		{
-			_log?.Invoke("Daemon failed to start");
-			return null;
-		}
-		return await _invoker.CompileAsync(scriptPath, args ?? Array.Empty<string>(), address, ct);
-	}
+		string scriptPath, string[]? args = null, CancellationToken ct = default) =>
+		await _invoker.CompileAsync(scriptPath, args ?? Array.Empty<string>(), _daemonAddress, ct);
 
 	// ── Run ─────────────────────────────────────────────────────────────
 

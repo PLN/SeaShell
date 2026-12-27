@@ -1,7 +1,9 @@
 using System;
 using System.Diagnostics;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using SeaShell.Installer;
 using SeaShell.Protocol;
 
 namespace SeaShell.Invoker;
@@ -22,12 +24,20 @@ public static class DaemonLauncher
 		string? daemonAddress = null,
 		Action<string>? log = null,
 		Action<string>? verboseLog = null,
-		CancellationToken ct = default) =>
-		EnsureRunningAsync(daemonAddress, () => DaemonManager.StartDaemon(log, verboseLog), verboseLog, ct);
+		CancellationToken ct = default)
+	{
+		var viaTask = false;
+		return EnsureRunningAsync(daemonAddress,
+			() => (viaTask = DaemonTasks.TryRunDaemonTask()) ? 0 : DaemonManager.StartDaemonProcess(log, verboseLog),
+			verboseLog, ct,
+			startProcess: () => viaTask ? DaemonManager.StartDaemonProcess(log, verboseLog) : 0);
+	}
 
 	// startDaemon: starts a daemon, 0 on success. A cancelled call never gets there.
+	// startProcess: the same without its scheduled task, when that didn't start one.
 	internal static async Task<string?> EnsureRunningAsync(
-		string? daemonAddress, Func<int> startDaemon, Action<string>? verboseLog, CancellationToken ct)
+		string? daemonAddress, Func<int> startDaemon, Action<string>? verboseLog, CancellationToken ct,
+		Func<int>? startProcess = null)
 	{
 		var requestedVersion = TransportEndpoint.CurrentVersion;
 		daemonAddress ??= TransportEndpoint.GetDaemonAddress(
@@ -59,7 +69,7 @@ public static class DaemonLauncher
 		if (startDaemon() != 0)
 			return null;
 
-		return await PollForDaemonAsync(daemonAddress, requestedVersion, ct);
+		return await PollForDaemonAsync(daemonAddress, requestedVersion, startProcess, ct);
 	}
 
 	/// <summary>Check if a daemon is currently running.</summary>
@@ -75,13 +85,16 @@ public static class DaemonLauncher
 	// booting or under load.
 	private static readonly TimeSpan StartTimeout = TimeSpan.FromSeconds(25);
 
+	// Task Scheduler starts a process within a second, or not at all
+	private static readonly TimeSpan TaskStartTimeout = TimeSpan.FromSeconds(5);
+
 	/// <summary>
 	/// Poll for a daemon to become available after StartDaemon.
 	/// Checks the primary address and all compatible higher-version addresses
 	/// on each iteration (a probe where nothing listens fails at once).
 	/// </summary>
 	private static async Task<string?> PollForDaemonAsync(
-		string primaryAddress, string requestedVersion, CancellationToken ct)
+		string primaryAddress, string requestedVersion, Func<int>? startProcess, CancellationToken ct)
 	{
 		var identity = TransportEndpoint.CurrentUserIdentity;
 		var requested = Version.Parse(requestedVersion);
@@ -101,6 +114,13 @@ public static class DaemonLauncher
 					continue;
 				if (await TransportClient.ProbeAsync(address, ct))
 					return address;
+			}
+
+			if (startProcess != null && OperatingSystem.IsWindows() && waited.Elapsed > TaskStartTimeout)
+			{
+				if (!InstalledProcesses.Find(SeaShellPaths.VersionDirIn(SeaShellPaths.DataDir, requestedVersion), InstalledProcesses.Daemon).Any())
+					startProcess();
+				startProcess = null;
 			}
 		}
 
