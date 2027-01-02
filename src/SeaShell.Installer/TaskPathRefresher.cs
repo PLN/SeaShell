@@ -4,50 +4,22 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
-using System.Text;
+using System.Runtime.Versioning;
 using System.Text.RegularExpressions;
-using System.Xml.Linq;
 using SeaShell;
 
 namespace SeaShell.Installer;
 
 /// <summary>
-/// Rewrites baked-in sea/seaw paths in pre-existing scheduled tasks (Windows)
-/// and crontab entries (Linux) so they point at the current install's binaries.
-/// Run from <c>seashell install</c> so user-scheduled scripts created under an
-/// older layout keep working after a version reorg.
+/// Updates scheduled scripts that an older SeaShell created: the jobs in Task Scheduler
+/// (Windows) get the <c>current</c> path and today's triggers, crontab entries (Linux) the
+/// path. Run from <c>seashell install</c>, before old versions are removed.
 /// </summary>
 public static class TaskPathRefresher
 {
 	private const string CronTag = "# seashell:";
-	private static readonly XNamespace TaskNs = "http://schemas.microsoft.com/windows/2004/02/mit/task";
 
-	// ── Pure rewrite cores (unit-testable, no process spawning) ─────────
-
-	/// <summary>
-	/// Rewrite the <c>&lt;Actions&gt;/&lt;Exec&gt;/&lt;Command&gt;</c> node of a Task Scheduler XML
-	/// to <paramref name="newCommand"/>. Returns null if the command already matches
-	/// (case-insensitive) or the XML doesn't contain an Exec/Command; otherwise returns
-	/// the rewritten XML string.
-	/// </summary>
-	public static string? RewriteXmlCommand(string xml, string newCommand)
-	{
-		XDocument doc;
-		try { doc = XDocument.Parse(xml); }
-		catch { return null; }
-
-		var commandEl = doc.Root?
-			.Element(TaskNs + "Actions")?
-			.Element(TaskNs + "Exec")?
-			.Element(TaskNs + "Command");
-		if (commandEl == null) return null;
-
-		if (string.Equals(commandEl.Value.Trim(), newCommand, StringComparison.OrdinalIgnoreCase))
-			return null;
-
-		commandEl.Value = newCommand;
-		return (doc.Declaration?.ToString() ?? "") + doc.ToString();
-	}
+	// ── Pure rewrite core (unit-testable, no process spawning) ──────────
 
 	/// <summary>
 	/// Rewrite the sea binary path in a crontab line tagged with <c># seashell:...</c>.
@@ -83,51 +55,43 @@ public static class TaskPathRefresher
 			? $"'{s.Replace("'", "'\\''")}'"
 			: s;
 
-	// ── I/O wrappers (not unit-tested) ──────────────────────────────────
+	// ── Windows and Linux ───────────────────────────────────────────────
 
 	/// <summary>
-	/// On Windows: enumerate user-script tasks under <c>\SeaShell\</c> and rewrite any
-	/// whose Exec command doesn't already point at <c>{CurrentBinDir}\seaw.exe</c>.
-	/// Skips daemon/elevator infrastructure tasks (they're re-registered separately).
+	/// On Windows: update the current user's scheduled scripts (see <see cref="ScriptTaskXml.Update"/>).
+	/// A job that can't be changed is reported and left; the cleanup keeps the version it starts from.
 	/// </summary>
 	public static void RefreshWindows(Action<string>? log)
 	{
-		if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) return;
+		if (OperatingSystem.IsWindows()) RefreshWindows(TaskQuery.Folder, SeaShellPaths.DataDir, log);
+	}
 
-		var targetCommand = Path.Combine(SeaShellPaths.CurrentBinDir, "seaw.exe");
-		var userPrefix = $"{Environment.UserName} - ";
-		var refreshed = 0;
-
-		foreach (var taskPath in TaskQuery.EnumerateFolder().ToList())
+	/// <summary>Same, for the jobs of an explicit Task Scheduler folder.</summary>
+	[SupportedOSPlatform("windows")]
+	public static void RefreshWindows(string folder, string dataDir, Action<string>? log)
+	{
+		if (ScriptTasks.List(out var unreadable, folder) is not { } tasks)
 		{
-			var name = taskPath.StartsWith(TaskQuery.Folder, StringComparison.Ordinal)
-				? taskPath[TaskQuery.Folder.Length..]
-				: Path.GetFileName(taskPath);
-
-			// Scheduled scripts only: never the daemon/elevator tasks (re-registered
-			// separately) nor the automatic-update task.
-			if (SeaShellTaskNames.KindOf(taskPath) != SeaShellTaskKind.Script) continue;
-			if (!name.StartsWith(userPrefix, StringComparison.OrdinalIgnoreCase)) continue;
-
-			var xml = QueryTaskXml(taskPath);
-			if (xml == null) continue;
-
-			var rewritten = RewriteXmlCommand(xml, targetCommand);
-			if (rewritten == null) continue; // already current or unparseable
-
-			if (DaemonTasks.RegisterTaskFromXml(taskPath, rewritten, elevatedContext: false, log: null))
+			log?.Invoke($"Could not read the scheduled scripts, so none were updated: {unreadable!.Message}");
+			return;
+		}
+		foreach (var task in tasks)
+		{
+			if (SeaShellTaskNames.ScriptOf(task.Path, Environment.UserName) is not { } name) continue;
+			try
 			{
-				log?.Invoke($"Refreshed task: {name}  →  {targetCommand}");
-				refreshed++;
+				if (ScriptTaskXml.Update(task.Xml, dataDir) is not { } update) continue;
+				var error = ScriptTasks.Update(task.Path, update.Xml);
+				log?.Invoke(error == null
+					? $"Updated scheduled script '{name}': {update.Changes}"
+					: $"Could not update scheduled script '{name}': {error.Message}"
+						+ (error.AccessDenied ? " 'dnx SeaShell install' from an elevated console can do it." : ""));
 			}
-			else
+			catch (Exception ex)
 			{
-				log?.Invoke($"Failed to refresh task: {name}");
+				log?.Invoke($"Could not update scheduled script '{name}': {ex.Message}");
 			}
 		}
-
-		if (refreshed > 0)
-			log?.Invoke($"Refreshed {refreshed} scheduled task(s).");
 	}
 
 	/// <summary>
@@ -160,33 +124,6 @@ public static class TaskPathRefresher
 	}
 
 	// ── Helpers ─────────────────────────────────────────────────────────
-
-	private static string? QueryTaskXml(string taskPath)
-	{
-		try
-		{
-			var psi = new ProcessStartInfo
-			{
-				FileName = "schtasks.exe",
-				UseShellExecute = false,
-				RedirectStandardOutput = true,
-				RedirectStandardError = true,
-				CreateNoWindow = true,
-				StandardOutputEncoding = Encoding.Unicode,
-			};
-			psi.ArgumentList.Add("/Query");
-			psi.ArgumentList.Add("/TN");
-			psi.ArgumentList.Add(taskPath);
-			psi.ArgumentList.Add("/XML");
-
-			using var proc = Process.Start(psi)!;
-			var output = proc.StandardOutput.ReadToEnd();
-			proc.WaitForExit(5_000);
-			if (proc.ExitCode != 0) return null;
-			return output.TrimStart('\uFEFF');
-		}
-		catch { return null; }
-	}
 
 	private static List<string> ReadCrontab()
 	{

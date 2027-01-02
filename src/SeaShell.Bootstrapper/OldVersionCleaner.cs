@@ -12,6 +12,7 @@ namespace SeaShell.Bootstrapper;
 /// Remove the versions that this install supersedes. One that is still in use keeps running
 /// and keeps its directory; it only loses its tasks and markers, so nothing new starts from
 /// it. The new daemon's hourly sweep or a later install stops it and removes it once it is idle.
+/// One that a scheduled script still starts from stays installed.
 /// </summary>
 internal sealed class OldVersionCleaner
 {
@@ -29,8 +30,22 @@ internal sealed class OldVersionCleaner
 			Console.WriteLine();
 			Console.WriteLine("  Cleaning up old versions:");
 		}
+		var jobs = ScriptJobs();
+		var kept = new List<Version>();
 		foreach (var (version, dir) in older)
 		{
+			// A job the install could not change: without this version it would fail from now on
+			var inside = Path.GetFullPath(dir) + Path.DirectorySeparatorChar;
+			var startsHere = jobs.Where(j => j.Programs.Any(p => p.StartsWith(inside, StringComparison.OrdinalIgnoreCase)))
+				.Select(j => $"'{j.Name}'").ToList();
+			if (startsHere.Count > 0)
+			{
+				Console.WriteLine($"    v{version}: kept, scheduled script {string.Join(", ", startsHere)} still starts from it");
+				KeepInstalled(dir);
+				kept.Add(version);
+				continue;
+			}
+
 			// With the markers gone BinaryDiscovery no longer returns this version
 			MarkerFile.Delete(dir, MarkerFile.DaemonPath);
 			MarkerFile.Delete(dir, MarkerFile.ElevatorPath);
@@ -43,7 +58,31 @@ internal sealed class OldVersionCleaner
 			InstallFault.At("retire");
 		}
 		if (_target.IsWindows)
-			DaemonTasks.RemoveOtherVersionTasks(_target.Identity, msg => Console.WriteLine($"    {msg}"));
+			DaemonTasks.RemoveOtherVersionTasks(_target.Identity, kept, msg => Console.WriteLine($"    {msg}"));
+	}
+
+	// An earlier install may have retired it while it was in use. Without its markers the
+	// daemon's sweep would remove it as soon as nothing runs from it.
+	private static void KeepInstalled(string dir)
+	{
+		try
+		{
+			MarkerFile.WriteBinary(dir, MarkerFile.DaemonPath, "seashell-daemon");
+			MarkerFile.WriteBinary(dir, MarkerFile.ElevatorPath, "seashell-elevator");
+		}
+		catch (Exception ex)
+		{
+			Console.WriteLine($"    WARNING: it may still be removed when nothing runs from it: {ex.Message}");
+		}
+	}
+
+	// The scheduled scripts and what they start. None when they can't be read, which the update
+	// of the jobs just reported, and none for SYSTEM, whose jobs an install doesn't update.
+	private List<(string Name, IReadOnlyList<string> Programs)> ScriptJobs()
+	{
+		if (!OperatingSystem.IsWindows() || !_target.Scope.RefreshScheduledTaskPaths) return [];
+		return (ScriptTasks.List(out _) ?? [])
+			.Select(t => (SeaShellTaskNames.NameOf(t.Path), ScriptTaskXml.Programs(t.Xml))).ToList();
 	}
 
 	/// <summary>Undo an install of this version that was not activated.</summary>

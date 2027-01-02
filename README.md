@@ -549,6 +549,19 @@ Supported init systems (auto-detected): Windows Service, systemd, runit, OpenRC,
 - `SeaShell Daemon (SYSTEM) {version}` — BootTrigger, HighestAvailable. Only registered when the scope includes SYSTEM (`--all`, `--system`).
 - `SeaShell Update ({user})` / `SeaShell Update (SYSTEM)` — daily, only with automatic updates on (`seashell update --auto on`, see [Automatic updates](#automatic-updates)). Install and stop never end these; uninstall removes them.
 
+`seashell schedule <script> <timing>` adds a job for a script, `{user} - {script}`, that runs while the user is logged on:
+
+| Timing | Starts |
+|---|---|
+| `every 5 minutes [at 00:02]`, `hourly [at :15]` | one start that repeats without end |
+| `every 6 hours [at 01:00] [for 12 hours]` | a daily start for each run: 01:00, 07:00, 13:00 |
+| `every 5 minutes at 08:00 for 10 hours` | a daily start that repeats for that long |
+| `daily [at 09:00]`, `weekly on mon,fri [at 08:00]` | a daily or weekly start |
+| `weekly on mon,fri every 5 minutes at 08:00 for 10 hours` | a start on those days that repeats for that long |
+| `@logon`, `@reboot` | at logon, at boot |
+
+Install and update point existing jobs to the current version and give repeating ones from before 0.6.6 these starts. Jobs that start another program, and triggers changed by hand, are left alone. A job made from an elevated console can only be changed with administrator rights; an install without them names it, and `dnx SeaShell install` from an elevated console converts it. `seashell schedule` without arguments lists the jobs with their last and next run.
+
 Use `sea --start` / `sea --stop` / `sea --status` (or `seashell start`/`stop`/`status`) for lifecycle and state. `sea --stop` uses IPC first (works on Linux too), then ends Task Scheduler tasks. The daemon also starts lazily on first `sea` invocation if no task is registered.
 
 The elevator is optional — without it, `//sea_elevate` scripts require an already

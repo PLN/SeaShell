@@ -336,8 +336,8 @@ jobs:
     #
     # Windows: & ([scriptblock]::Create($env:SEASHELL_CI_CLEANUP_PS1)) [-Apply] [-Tasks] [-UserOnly] [-Names a.exe,b.exe]
     #   Without -Apply it only lists. -Tasks: also the \SeaShell\ tasks of the
-    #   runner account and SYSTEM (daemon, elevator, update) and the test's
-    #   own scheduled script; other tasks in the folder are left alone.
+    #   runner account and SYSTEM (daemon, elevator, update) and the tests'
+    #   own scheduled scripts; other tasks in the folder are left alone.
     #   -Names / -UserOnly: only those executables, only the runner account's.
     # Linux: printf '%s\n' "$SEASHELL_CI_CLEANUP_SH" | sudo bash -s -- list|apply "$(id -u)" "$(id -un)" "$DATA" "$GITHUB_WORKSPACE" "${TMPDIR:-/tmp}" "${RUNNER_TEMP:-}"
     #   As root (root's /proc entries); apply also removes the runner
@@ -440,7 +440,7 @@ jobs:
         }
         if ($Tasks) {
           $u = [regex]::Escape($env:USERNAME)
-          $pattern = "^(SeaShell (Daemon|Elevator|Update) \(($u|SYSTEM)\)|$u - schedule_marker_test$)"
+          $pattern = "^(SeaShell (Daemon|Elevator|Update) \(($u|SYSTEM)\)|$u - schedule_(marker|old_[a-z]+)_test$)"
           foreach ($t in @(Get-ScheduledTask -TaskPath '\SeaShell\' -ErrorAction SilentlyContinue)) {
             $what = "\SeaShell\$($t.TaskName) (runs as $($t.Principal.UserId))"
             if ($t.TaskName -notmatch $pattern) { Write-Host "  left alone: task $what"; continue }
@@ -616,6 +616,44 @@ jobs:
           fi
           echo "MIGRATE_FROM=$RELEASED" >> "$GITHUB_ENV"
 
+      # Jobs as 0.6.5 and earlier made them: a daily trigger that repeats for a day, and seaw.exe
+      # of one version. The update has to convert them; "after the update" below checks it.
+      # The one that runs every minute is disabled until then, so it does not run during the
+      # install tests. The third is not SeaShell's to change.
+      - name: "Schedule test: old jobs, before the update (Windows)"
+        if: matrix.os == 'windows'
+        shell: powershell
+        run: |
+          if (-not $env:MIGRATE_FROM) { Write-Host 'Skipped: no previous release (see the previous step)'; exit 0 }
+          $dir = Join-Path (Get-Location).Path "artifacts\old jobs $([char]0xE9)"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Remove-Item "$dir\*" -Force
+          Copy-Item test\schedule_marker_test.cs $dir
+          $seaw = "$env:LOCALAPPDATA\seashell\v$env:MIGRATE_FROM\bin\seaw.exe"
+          if (-not (Test-Path $seaw)) { Write-Host "FAIL: no $seaw"; exit 1 }
+          $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $s = New-Object -ComObject Schedule.Service; $s.Connect()
+          $folder = $s.GetFolder('\SeaShell')
+          function Add-Job($name, $start, $every, $enabled, $command, $arguments) {
+            $xml = @"
+          <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+            <RegistrationInfo><Description>SeaShell scheduled script: $name</Description></RegistrationInfo>
+            <Triggers><CalendarTrigger><StartBoundary>2025-01-01T${start}:00</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay><Repetition><Interval>$every</Interval><Duration>P1D</Duration></Repetition></CalendarTrigger></Triggers>
+            <Principals><Principal id="Author"><UserId>$sid</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+            <Settings><Enabled>$enabled</Enabled><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>
+            <Actions><Exec><Command>$command</Command><Arguments>$arguments</Arguments><WorkingDirectory>$dir</WorkingDirectory></Exec></Actions>
+          </Task>
+          "@
+            # The file that the check compares with: as Task Scheduler gives it back
+            $task = $folder.RegisterTask("$env:USERNAME - $name", $xml, 6, $null, $null, 3, $null)
+            [IO.File]::WriteAllText("$dir\$name.xml", $task.Xml)
+            Write-Host "Registered: $($task.Path), every $every"
+          }
+          $script = "&quot;$dir\schedule_marker_test.cs&quot;"
+          Add-Job 'schedule_old_minute_test' '00:00' 'PT1M' 'false' $seaw "$script minute.txt"
+          Add-Job 'schedule_old_hours_test' '01:00' 'PT6H' 'true' $seaw $script
+          Add-Job 'schedule_old_foreign_test' '00:00' 'PT12H' 'true' 'cmd.exe' '/c exit 0'
+
       # The kind of the user PATH registry value before this build's
       # bootstrapper first edits it (after the previous release's install,
       # whose own PATH handling is not under test). The uninstall test asserts
@@ -700,6 +738,52 @@ jobs:
           sed -i 's/watch A/watch B/' watch.cs
           seen "watch B" || fail "the watch session does not reload"
           echo "OK"
+
+      # The step above ended with a complete `seashell update`; no install ran since.
+      - name: "Schedule test: old jobs, after the update (Windows)"
+        if: matrix.os == 'windows'
+        shell: powershell
+        run: |
+          if (-not $env:MIGRATE_FROM) { Write-Host 'Skipped: no previous release'; exit 0 }
+          $dir = Join-Path (Get-Location).Path "artifacts\old jobs $([char]0xE9)"
+          $seaw = "$env:LOCALAPPDATA\seashell\current\bin\seaw.exe"
+          $s = New-Object -ComObject Schedule.Service; $s.Connect()
+          $folder = $s.GetFolder('\SeaShell')
+          $script:failed = $false
+          function Check($ok, $what) { if ($ok) { Write-Host "OK: $what" } else { Write-Host "FAIL: $what"; $script:failed = $true } }
+          try {
+            foreach ($name in 'schedule_old_minute_test', 'schedule_old_hours_test') {
+              $task = $folder.GetTask("$env:USERNAME - $name")
+              Write-Host $task.Xml
+              $new = ([xml]$task.Xml).Task; $old = ([xml][IO.File]::ReadAllText("$dir\$name.xml")).Task
+              Check ($new.Actions.Exec.Command -eq $seaw) "$name starts $seaw"
+              Check ($new.Actions.Exec.Arguments -ceq $old.Actions.Exec.Arguments) "$name keeps its arguments"
+              Check ($new.Settings.OuterXml -ceq $old.Settings.OuterXml) "$name keeps its settings"
+              $triggers = @($new.Triggers.ChildNodes)
+              if ($name -eq 'schedule_old_minute_test') {
+                Check ($triggers.Count -eq 1 -and $triggers[0].LocalName -eq 'TimeTrigger') 'one start'
+                Check ($triggers[0].Repetition.Interval -eq 'PT1M' -and -not $triggers[0].Repetition.Duration) 'repeats every minute without end'
+                Check ($triggers[0].StartBoundary -match '[+-]\d\d:\d\d$') "start with the time zone offset ($($triggers[0].StartBoundary))"
+              } else {
+                $starts = @($triggers | ForEach-Object { $_.StartBoundary -replace '^.*T', '' }) -join ' '
+                Check ($starts -eq '01:00:00 07:00:00 13:00:00 19:00:00') "a daily start at $starts"
+                Check (-not ($triggers | Where-Object { $_.LocalName -ne 'CalendarTrigger' -or $_.Repetition })) 'plain daily triggers'
+              }
+            }
+            $foreign = $folder.GetTask("$env:USERNAME - schedule_old_foreign_test").Xml
+            Check ($foreign -ceq [IO.File]::ReadAllText("$dir\schedule_old_foreign_test.xml")) 'the job that starts cmd.exe is untouched'
+
+            # It has to start by itself, at the next minute
+            $marker = "$dir\minute.txt"
+            Remove-Item $marker -Force -ErrorAction SilentlyContinue
+            $task = $folder.GetTask("$env:USERNAME - schedule_old_minute_test")
+            $task.Enabled = $true
+            for ($i = 0; $i -lt 180 -and -not (Test-Path $marker); $i++) { Start-Sleep -Milliseconds 500 }
+            Check (Test-Path $marker) "the converted job starts by itself (last run $($task.LastRunTime), result 0x$('{0:X}' -f $task.LastTaskResult))"
+          } finally {
+            foreach ($name in 'minute', 'hours', 'foreign') { try { $folder.DeleteTask("$env:USERNAME - schedule_old_${name}_test", 0) } catch { Write-Host "not deleted: $name ($_)" } }
+          }
+          if ($script:failed) { exit 1 }
 
       # Migration test, part 2: this build's bootstrapper (it carries the
       # archives) run without installing it as a tool, with no scope flags.
@@ -1651,6 +1735,19 @@ jobs:
         run: |
           sea --schedule "test/schedule_marker_test.cs" @logon
           sea --schedule-list | grep -q "schedule_marker_test"
+
+      # A job must not depend on the version that made it: an update removes that one
+      - name: "Test: seashell schedule starts from current (Windows)"
+        if: matrix.os == 'windows'
+        shell: powershell
+        run: |
+          seashell schedule "test/schedule_marker_test.cs" every 5 minutes
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          [xml]$xml = schtasks /Query /TN "\SeaShell\$env:USERNAME - schedule_marker_test" /XML | Out-String
+          $command = $xml.Task.Actions.Exec.Command
+          Write-Host $command
+          if ($command -ne "$env:LOCALAPPDATA\seashell\current\bin\seaw.exe") { Write-Host 'FAIL: not from current'; exit 1 }
+          if (-not $xml.Task.Triggers.TimeTrigger) { Write-Host 'FAIL: not one start that repeats'; exit 1 }
 
       - name: "Test: schedule trigger (Windows)"
         if: matrix.os == 'windows'

@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading.Tasks;
 using System.Xml.Linq;
 using SeaShell.Ipc;
@@ -196,19 +198,21 @@ public static class DaemonTasks
 	/// <summary>
 	/// Remove the daemon and elevator tasks of a target's other versions, once this version
 	/// is active. Their processes run on: those of an idle version were stopped before, a busy
-	/// one is left alone and must only not start again. Matches pre-0.6.0 names too.
+	/// one is left alone and must only not start again. Matches pre-0.6.0 names too. The
+	/// versions in <paramref name="keep"/> stay installed, so their tasks stay as well.
 	/// </summary>
-	public static void RemoveOtherVersionTasks(SeaShellIdentity target, Action<string>? log) =>
-		RemoveTasks(target, ofThisVersion: false, log);
+	public static void RemoveOtherVersionTasks(SeaShellIdentity target, IReadOnlyCollection<Version> keep, Action<string>? log) =>
+		RemoveTasks(target, ofThisVersion: false, keep, log);
 
 	/// <summary>Remove this version's daemon and elevator tasks: it was not activated.</summary>
 	public static void RemoveThisVersionTasks(SeaShellIdentity target, Action<string>? log) =>
-		RemoveTasks(target, ofThisVersion: true, log);
+		RemoveTasks(target, ofThisVersion: true, [], log);
 
-	private static void RemoveTasks(SeaShellIdentity target, bool ofThisVersion, Action<string>? log)
+	private static void RemoveTasks(SeaShellIdentity target, bool ofThisVersion, IReadOnlyCollection<Version> keep, Action<string>? log)
 	{
 		foreach (var path in TaskQuery.EnumerateFolder().ToList())
 		{
+			if (TaskQuery.ParseVersionSuffix(path) is { } version && keep.Contains(version)) continue;
 			var name = SeaShellTaskNames.NameOf(path);
 			foreach (var component in new[] { "Daemon", "Elevator" })
 			{
@@ -278,7 +282,8 @@ public static class DaemonTasks
 		var tempXml = Path.Combine(Path.GetTempPath(), $"seashell-task-{Guid.NewGuid():N}.xml");
 		try
 		{
-			File.WriteAllText(tempXml, xml);
+			// schtasks reads a file without a BOM in the ANSI code page: José became JosÃ©
+			File.WriteAllText(tempXml, xml, Encoding.Unicode);
 			var psi = new ProcessStartInfo
 			{
 				FileName = "schtasks.exe",

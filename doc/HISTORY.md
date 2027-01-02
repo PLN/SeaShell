@@ -1,5 +1,25 @@
 # History
 
+## v0.6.6 (2027-01-02)
+
+**Scheduled scripts (Windows).** All of these were in 0.6.5 and earlier too.
+
+- **A repeating job no longer stops for a day.** `hourly` and `every N ...` started a new series at the same
+  time each day, usually midnight, and when Windows lost that one start the job did not run until the next day.
+  Up to one hour there is now one start that repeats without end; above that, one daily start per run.
+  `every N ... for H hours` with a short interval and `weekly ... every N ...` still need their daily or weekly start.
+- **An update repairs existing jobs.** It was meant to, but could not read them and skipped them all without a
+  message. The first update to this version converts them and says what it changed; jobs that start another
+  program are left alone.
+- `seashell schedule` no longer ties a job to the installed version, whose directory a later update removes.
+  `sea --schedule` never did. A version that a job still starts from, because the job could not be changed, is kept.
+- Letters such as é in a script path or user name are kept.
+- The list shows the last and next run, a failed result, missed runs, and a job whose program is gone. When the
+  jobs can't be read it says so, instead of "No scheduled scripts".
+- An interval of more than a day is refused with a clear message.
+- `every 7 minutes`, or another interval up to an hour that does not divide a day, no longer starts again at the same
+  time each day.
+
 ## v0.6.5 (2026-12-27)
 
 All of these were in 0.6.4 and earlier too.

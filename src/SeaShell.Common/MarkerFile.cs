@@ -66,6 +66,22 @@ public static class MarkerFile
 		File.WriteAllText(GetPath(versionDir, markerName), content);
 	}
 
+	/// <summary>
+	/// Write the marker of a binary in the version's <c>bin</c>: <see cref="DaemonPath"/> or
+	/// <see cref="ElevatorPath"/>. False, and no marker, when the binary isn't there.
+	/// </summary>
+	public static bool WriteBinary(string versionDir, string markerName, string binaryName)
+	{
+		foreach (var file in new[] { OperatingSystem.IsWindows() ? $"{binaryName}.exe" : binaryName, $"{binaryName}.dll" })
+		{
+			var path = Path.Combine(versionDir, "bin", file);
+			if (!File.Exists(path)) continue;
+			Write(versionDir, markerName, path);
+			return true;
+		}
+		return false;
+	}
+
 	/// <summary>Delete a marker file. No-op if already absent.</summary>
 	public static void Delete(string versionDir, string markerName)
 	{

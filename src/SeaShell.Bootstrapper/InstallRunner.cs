@@ -1,7 +1,6 @@
 using System;
 using System.Diagnostics;
 using System.IO;
-using System.Linq;
 using System.Threading.Tasks;
 using SeaShell;
 using SeaShell.Installer;
@@ -211,10 +210,8 @@ internal sealed class InstallRunner
 
 	private void WriteBinaryMarker(string marker, string name)
 	{
-		var binary = new[] { _target.IsWindows ? $"{name}.exe" : name, $"{name}.dll" }
-			.Select(f => Path.Combine(_target.BinDir, f)).FirstOrDefault(File.Exists);
-		if (binary != null) MarkerFile.Write(_target.VersionDir, marker, binary);
-		Console.WriteLine($"  {marker}: {(binary != null ? "ok" : "not found")}");
+		var written = MarkerFile.WriteBinary(_target.VersionDir, marker, name);
+		Console.WriteLine($"  {marker}: {(written ? "ok" : "not found")}");
 	}
 
 	/// <summary>

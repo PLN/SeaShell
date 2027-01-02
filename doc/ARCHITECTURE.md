@@ -56,7 +56,7 @@ plus a bootstrapper for installation:
 | Project | Role |
 |---|---|
 | **SeaShell.Bootstrapper** | Dotnet tool (`seashell` command). Extracts per-RID archives, registers daemon/elevator tasks, manages PATH and file associations. `--system` installs for the LocalSystem target directly from an elevated console (no SYSTEM-context execution); `--all` does user + elevator + SYSTEM behind one UAC prompt. `schedule`/`unschedule` for Task Scheduler script management. `Program.cs` only parses the command line and dispatches; each command is its own class (`InstallRunner`, `InstallAllRunner`, `UninstallRunner`, `InstallationVerifier`, `OldVersionCleaner`, `StatusReporter`, `DaemonLifecycle`, `ScheduleCommands`), and the install target (`InstallTarget`: identity + version + derived paths) is passed to them explicitly — `install --all` retargets by building a new one per pass rather than mutating shared state. |
-| **SeaShell.Installer** | Installation policy shared by the bootstrapper and its tests: InstallLock (per-target mutex/file lock), TaskQuery + SeaShellTaskNames (schtasks), DaemonTasks/FileAssoc/TaskPathRefresher/LegacyCleanup registration helpers, and the pure decision types the bootstrapper branches on (InstallGate, InstallAllPlanner, InstallScope, VersionCleanupPlan, VerificationRules, StatusRules, WindowsPathEntries). Kept free of console and process side effects so the decisions are unit-testable (EngineTest). |
+| **SeaShell.Installer** | Installation policy shared by the bootstrapper and its tests: InstallLock (per-target mutex/file lock), TaskQuery + SeaShellTaskNames (schtasks), DaemonTasks/FileAssoc/TaskPathRefresher/LegacyCleanup registration helpers, scheduled script jobs (Task Scheduler's COM interface), and the pure decision types the bootstrapper branches on (InstallGate, InstallAllPlanner, InstallScope, VersionCleanupPlan, VerificationRules, StatusRules, WindowsPathEntries). Kept free of console and process side effects so the decisions are unit-testable (EngineTest). |
 | **SeaShell.Cli** | CLI entry point (sea.exe / seaw.exe). Argument parsing, REPL client, exit delay. Thin wrapper around Invoker. |
 | **SeaShell.Invoker** | Shared execution engine. `ScriptInvoker` (compile, execute, watch, reload, restart, mutex, attach, elevate), `DaemonLauncher`, `DaemonManager`, `ScheduledTasks`, `DirectiveScanner`, `ScriptMutex`. Used by CLI, Host, and ServiceHost. |
 | **SeaShell.Daemon** | Compilation server. Listens for `RunRequest`, compiles via Engine, returns artifact paths. Holds Elevator connection. Runs `ScriptWatcher` for hot-swap. |
@@ -406,7 +406,10 @@ while property renames and type changes can break compatibility.
 2. **Switch** `current` in one step (`JunctionHelper`: the reparse data on Windows, `rename`
    on Linux). From here on the install only goes forward.
 3. **Wire up:** PATH or links, schedules, file associations, elevator.
-4. **Retire** the older versions: their markers and tasks go. One that is idle is stopped
+   Existing script jobs are converted here, by the new version's code and before an old version
+   can go.
+4. **Retire** the older versions: their markers and tasks go, unless a script job that could not
+   be changed still starts from one. One that is idle is stopped
    and removed. One in use (`VersionInUse`: a running `sea`, sessions, or a daemon that does
    not answer) keeps running; the new daemon's hourly sweep ends and removes it later, and
    its elevator ends itself when its daemon is gone.

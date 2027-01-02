@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using System.Xml.Linq;
 using SeaShell.Installer;
 
@@ -239,25 +241,26 @@ public static class ScriptScheduler
 
 	// ── Windows: Task Scheduler ────────────────────────────────────────
 
-	private const string TaskFolder = "\\SeaShell\\";
-
 	private static string GetTaskName(string scriptStem)
 		=> $"{Environment.UserName} - {scriptStem}";
 
+	[SupportedOSPlatform("windows")]
 	private static int ScheduleWindows(string scriptPath, ScheduleSpec spec, Action<string>? log)
 	{
+		if (WindowsProblem(spec) is { } problem)
+		{
+			log?.Invoke(problem);
+			return 1;
+		}
+
 		var stem = Path.GetFileNameWithoutExtension(scriptPath);
 		var taskName = GetTaskName(stem);
-		var fullName = TaskFolder + taskName;
+		var fullName = TaskQuery.Folder + taskName;
 
-		// Find seaw.exe in the same directory as this assembly, or via the current junction
-		var binDir = Path.GetDirectoryName(typeof(ScriptScheduler).Assembly.Location) ?? ".";
-		var seawPath = Path.Combine(binDir, "seaw.exe");
+		// From `current`, so the job survives updates; beside this assembly only without an install
+		var seawPath = Path.Combine(SeaShellPaths.CurrentBinDir, "seaw.exe");
 		if (!File.Exists(seawPath))
-		{
-			// Use the current junction — scheduled tasks survive version upgrades
-			seawPath = Path.Combine(SeaShellPaths.CurrentBinDir, "seaw.exe");
-		}
+			seawPath = Path.Combine(Path.GetDirectoryName(typeof(ScriptScheduler).Assembly.Location) ?? ".", "seaw.exe");
 		if (!File.Exists(seawPath))
 		{
 			log?.Invoke("seaw.exe not found. Is SeaShell installed?");
@@ -267,153 +270,99 @@ public static class ScriptScheduler
 		var workingDir = Path.GetDirectoryName(scriptPath) ?? ".";
 		var xml = BuildScriptTaskXml(seawPath, scriptPath, workingDir, spec);
 
-		// Write XML to temp file
-		var tmpFile = Path.GetTempFileName();
-		try
+		if (ScriptTasks.CreateOrReplace(fullName, xml) is { } error)
 		{
-			File.WriteAllText(tmpFile, xml);
-
-			var psi = new ProcessStartInfo
-			{
-				FileName = "schtasks.exe",
-				UseShellExecute = false,
-				RedirectStandardOutput = true,
-				RedirectStandardError = true,
-			};
-			psi.ArgumentList.Add("/Create");
-			psi.ArgumentList.Add("/TN");
-			psi.ArgumentList.Add(fullName);
-			psi.ArgumentList.Add("/XML");
-			psi.ArgumentList.Add(tmpFile);
-			psi.ArgumentList.Add("/F"); // force replace
-
-			using var proc = Process.Start(psi)!;
-			proc.WaitForExit(10_000);
-			var stderr = proc.StandardError.ReadToEnd().Trim();
-
-			if (proc.ExitCode == 0)
-			{
-				log?.Invoke($"Scheduled: {fullName}");
-				log?.Invoke($"  action: seaw.exe {scriptPath}");
-				log?.Invoke($"  timing: {FormatSpec(spec)}");
-				return 0;
-			}
-
-			log?.Invoke($"Failed to create task: {stderr}");
+			log?.Invoke($"Failed to create task: {error.Message}");
 			return 1;
 		}
-		finally
-		{
-			try { File.Delete(tmpFile); } catch { }
-		}
+		log?.Invoke($"Scheduled: {fullName}");
+		log?.Invoke($"  action: seaw.exe {scriptPath}");
+		log?.Invoke($"  timing: {FormatSpec(spec)}");
+		return 0;
 	}
+
+	/// <summary>Why Task Scheduler can't run this schedule as it is meant; null when it can.</summary>
+	internal static string? WindowsProblem(ScheduleSpec spec)
+	{
+		if (spec.Hour is < 0 or > 23 || spec.Minute is < 0 or > 59)
+			return $"Invalid time: {spec.Hour:D2}:{spec.Minute:D2}.";
+		if (spec.Kind != ScheduleKind.Interval) return null;
+		if (IntervalMinutesOf(spec) > 24 * 60)
+			return "An interval of more than 24 hours is not supported. Use daily or weekly.";
+		if (spec.DurationHours > 0 && IntervalMinutesOf(spec) > spec.DurationHours * 60L)
+			return "The interval is longer than the time given with 'for'.";
+		return null;
+	}
+
+	private static long IntervalMinutesOf(ScheduleSpec spec) => spec.IntervalValue * (spec.IntervalMinutes ? 1L : 60L);
 
 	private static int UnscheduleWindows(string scriptStem, Action<string>? log)
 	{
 		var taskName = GetTaskName(scriptStem);
-		var fullName = TaskFolder + taskName;
+		var fullName = TaskQuery.Folder + taskName;
 
-		var psi = new ProcessStartInfo
+		if (TaskQuery.Probe(fullName) == PartPresence.Absent)
 		{
-			FileName = "schtasks.exe",
-			UseShellExecute = false,
-			RedirectStandardOutput = true,
-			RedirectStandardError = true,
-		};
-		psi.ArgumentList.Add("/Delete");
-		psi.ArgumentList.Add("/TN");
-		psi.ArgumentList.Add(fullName);
-		psi.ArgumentList.Add("/F");
-
-		try
-		{
-			using var proc = Process.Start(psi)!;
-			proc.WaitForExit(10_000);
-			if (proc.ExitCode == 0)
-			{
-				log?.Invoke($"Removed: {fullName}");
-				return 0;
-			}
 			log?.Invoke($"Task not found: {fullName}");
 			return 1;
 		}
-		catch (Exception ex)
+		if (!TaskQuery.Delete(fullName))
 		{
-			log?.Invoke($"Error: {ex.Message}");
+			log?.Invoke($"Could not remove: {fullName}");
 			return 1;
 		}
+		log?.Invoke($"Removed: {fullName}");
+		return 0;
 	}
 
+	[SupportedOSPlatform("windows")]
 	private static int ListWindows(Action<string>? log)
 	{
-		var psi = new ProcessStartInfo
+		if (ScriptTasks.List(out var error) is not { } tasks)
 		{
-			FileName = "schtasks.exe",
-			UseShellExecute = false,
-			RedirectStandardOutput = true,
-			RedirectStandardError = true,
-		};
-		psi.ArgumentList.Add("/Query");
-		psi.ArgumentList.Add("/TN");
-		psi.ArgumentList.Add("\\SeaShell\\");
-		psi.ArgumentList.Add("/FO");
-		psi.ArgumentList.Add("CSV");
-		psi.ArgumentList.Add("/NH");
-
-		try
-		{
-			using var proc = Process.Start(psi)!;
-			var output = proc.StandardOutput.ReadToEnd();
-			proc.WaitForExit(5_000);
-			if (proc.ExitCode != 0) { log?.Invoke("No scheduled scripts."); return 0; }
-
-			var user = Environment.UserName;
-			var found = false;
-
-			foreach (var line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries))
-			{
-				var parts = line.Split(',');
-				if (parts.Length < 3) continue;
-				var taskPath = parts[0].Trim('"', ' ', '\r');
-				var state = parts[2].Trim('"', ' ', '\r', '\n');
-
-				var taskName = taskPath.StartsWith(TaskFolder)
-					? taskPath[TaskFolder.Length..]
-					: taskPath;
-
-				// Skip daemon/elevator infrastructure tasks
-				if (taskName.StartsWith("SeaShell Daemon", StringComparison.OrdinalIgnoreCase)) continue;
-				if (taskName.StartsWith("SeaShell Elevator", StringComparison.OrdinalIgnoreCase)) continue;
-				if (taskName.StartsWith("SeaShell Update", StringComparison.OrdinalIgnoreCase)) continue;
-
-				// Only show current user's tasks
-				if (!taskName.StartsWith($"{user} - ", StringComparison.OrdinalIgnoreCase)) continue;
-
-				var scriptName = taskName[($"{user} - ".Length)..];
-				log?.Invoke($"  {scriptName,-30} {state.ToLowerInvariant()}");
-				found = true;
-			}
-
-			if (!found)
-				log?.Invoke("No scheduled scripts.");
-			return 0;
+			log?.Invoke($"Could not read the scheduled scripts: {error!.Message}");
+			return 1;
 		}
-		catch
+
+		var found = false;
+		foreach (var task in tasks)
 		{
+			// Only show current user's tasks
+			if (SeaShellTaskNames.ScriptOf(task.Path, Environment.UserName) is not { } scriptName) continue;
+			log?.Invoke(FormatTask(scriptName, task));
+			found = true;
+		}
+
+		if (!found)
 			log?.Invoke("No scheduled scripts.");
-			return 0;
-		}
+		return 0;
+	}
+
+	private static string FormatTask(string scriptName, ScriptTask task)
+	{
+		static string Time(DateTime? time, string none) => time?.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) ?? none;
+
+		var line = $"  {scriptName,-30} {task.State,-8}  last {Time(task.LastRun, "never"),-16}  next {Time(task.Enabled ? task.NextRun : null, "none"),-16}";
+		// Not a result of the script: running, never ran, and twice "refused, it still runs"
+		if (unchecked((uint)task.LastResult) is not (0 or 0x41301 or 0x41303 or 0x800710E0 or 0x8004131F))
+			line += $"  result 0x{task.LastResult:X}";
+		if (task.MissedRuns != 0)
+			line += $"  missed {task.MissedRuns}";
+		// A bare name such as cmd.exe is found through the PATH
+		foreach (var program in ScriptTaskXml.Programs(task.Xml).Where(p => Path.IsPathFullyQualified(p) && !File.Exists(p)))
+			line += $"  PROGRAM NOT FOUND: {program}";
+		return line.TrimEnd();
 	}
 
 	// ── Windows: Task XML generation ───────────────────────────────────
 
 	internal static string BuildScriptTaskXml(string command, string scriptPath, string workingDir, ScheduleSpec spec)
 	{
-		XNamespace ns = "http://schemas.microsoft.com/windows/2004/02/mit/task";
+		var ns = ScriptTaskXml.Ns;
 		var userId = $"{Environment.UserDomainName}\\{Environment.UserName}";
 		var stem = Path.GetFileNameWithoutExtension(scriptPath);
 
-		var trigger = BuildTrigger(ns, userId, spec);
+		var triggers = BuildTrigger(ns, userId, spec);
 
 		var execContent = new List<XElement>
 		{
@@ -428,7 +377,7 @@ public static class ScriptScheduler
 				new XElement(ns + "RegistrationInfo",
 					new XElement(ns + "Description", $"SeaShell scheduled script: {stem}")
 				),
-				new XElement(ns + "Triggers", trigger),
+				new XElement(ns + "Triggers", triggers),
 				new XElement(ns + "Principals",
 					new XElement(ns + "Principal",
 						new XAttribute("id", "Author"),
@@ -458,38 +407,27 @@ public static class ScriptScheduler
 			?? "<?xml version=\"1.0\" encoding=\"UTF-16\"?>" + doc.ToString();
 	}
 
-	private static XElement BuildTrigger(XNamespace ns, string userId, ScheduleSpec spec)
+	// Only anchors the schedule: the first start is the next one that is due
+	private static readonly DateTime FirstDay = new(2025, 1, 1);
+
+	private static IReadOnlyList<XElement> BuildTrigger(XNamespace ns, string userId, ScheduleSpec spec)
 	{
 		switch (spec.Kind)
 		{
 			case ScheduleKind.Reboot:
-				return new XElement(ns + "BootTrigger",
-					new XElement(ns + "Enabled", "true"));
+				return [new XElement(ns + "BootTrigger",
+					new XElement(ns + "Enabled", "true"))];
 
 			case ScheduleKind.Logon:
-				return new XElement(ns + "LogonTrigger",
+				return [new XElement(ns + "LogonTrigger",
 					new XElement(ns + "Enabled", "true"),
-					new XElement(ns + "UserId", userId));
+					new XElement(ns + "UserId", userId))];
 
 			case ScheduleKind.Daily:
-				return new XElement(ns + "CalendarTrigger",
-					new XElement(ns + "StartBoundary", $"2025-01-01T{spec.Hour:D2}:{spec.Minute:D2}:00"),
-					new XElement(ns + "Enabled", "true"),
-					new XElement(ns + "ScheduleByDay",
-						new XElement(ns + "DaysInterval", "1")));
+				return [ScriptTaskXml.Daily(FirstDay.AddHours(spec.Hour).AddMinutes(spec.Minute))];
 
 			case ScheduleKind.Hourly:
-			{
-				var trigger = new XElement(ns + "CalendarTrigger",
-					new XElement(ns + "StartBoundary", $"2025-01-01T00:{spec.Minute:D2}:00"),
-					new XElement(ns + "Enabled", "true"),
-					new XElement(ns + "ScheduleByDay",
-						new XElement(ns + "DaysInterval", "1")),
-					new XElement(ns + "Repetition",
-						new XElement(ns + "Interval", "PT1H"),
-						new XElement(ns + "Duration", "P1D")));
-				return trigger;
-			}
+				return ScriptTaskXml.Repeating(FirstDay.AddMinutes(spec.Minute), TimeSpan.FromHours(1), TimeSpan.FromDays(1));
 
 			case ScheduleKind.Weekly:
 			{
@@ -515,25 +453,14 @@ public static class ScriptScheduler
 						new XElement(ns + "Interval", interval),
 						new XElement(ns + "Duration", duration)));
 				}
-				return trigger;
+				return [trigger];
 			}
 
 			case ScheduleKind.Interval:
-			{
-				var interval = spec.IntervalMinutes
-					? $"PT{spec.IntervalValue}M"
-					: $"PT{spec.IntervalValue}H";
-				var duration = spec.DurationHours > 0 ? $"PT{spec.DurationHours}H" : "P1D";
-
-				return new XElement(ns + "CalendarTrigger",
-					new XElement(ns + "StartBoundary", $"2025-01-01T{spec.Hour:D2}:{spec.Minute:D2}:00"),
-					new XElement(ns + "Enabled", "true"),
-					new XElement(ns + "ScheduleByDay",
-						new XElement(ns + "DaysInterval", "1")),
-					new XElement(ns + "Repetition",
-						new XElement(ns + "Interval", interval),
-						new XElement(ns + "Duration", duration)));
-			}
+				return ScriptTaskXml.Repeating(
+					FirstDay.AddHours(spec.Hour).AddMinutes(spec.Minute),
+					TimeSpan.FromMinutes(IntervalMinutesOf(spec)),
+					spec.DurationHours is > 0 and < 24 ? TimeSpan.FromHours(spec.DurationHours) : TimeSpan.FromDays(1));
 
 			default:
 				throw new ArgumentOutOfRangeException();

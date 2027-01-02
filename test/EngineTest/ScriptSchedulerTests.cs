@@ -2,6 +2,7 @@ using System;
 using System.Linq;
 using System.Xml.Linq;
 using Xunit;
+using SeaShell.Installer;
 using SeaShell.Invoker;
 using static SeaShell.Invoker.ScriptScheduler;
 
@@ -234,4 +235,58 @@ public class ScriptSchedulerTests
 		var xml = XDocument.Parse(BuildScriptTaskXml("seaw.exe", script, @"C:\", new ScheduleSpec(ScheduleKind.Daily)));
 		Assert.Equal(expected, xml.Descendants().Single(e => e.Name.LocalName == "Arguments").Value);
 	}
+
+	// ── Windows triggers ───────────────────────────────────────────
+
+	private static XElement[] Triggers(string timing) =>
+		XDocument.Parse(BuildScriptTaskXml("seaw.exe", @"C:\a.cs", @"C:\", ParseTiming(timing.Split(' '))!))
+			.Descendants(ScriptTaskXml.Ns + "Triggers").Single().Elements().ToArray();
+
+	private static string? Value(XElement trigger, string name) =>
+		trigger.Descendants(ScriptTaskXml.Ns + name).SingleOrDefault()?.Value;
+
+	// A daily start that is lost would cost the whole day
+	[Theory]
+	[InlineData("hourly at :15", "PT1H", "2025-01-01T00:15:00")]
+	[InlineData("every 5 minutes", "PT5M", "2025-01-01T00:00:00")]
+	public void Triggers_ShortInterval_RepeatsWithoutEnd(string timing, string interval, string start)
+	{
+		var trigger = Assert.Single(Triggers(timing));
+		Assert.Equal("TimeTrigger", trigger.Name.LocalName);
+		Assert.Equal(interval, Value(trigger, "Interval"));
+		Assert.Null(Value(trigger, "Duration"));
+		var boundary = Value(trigger, "StartBoundary")!;
+		Assert.Matches(@"[+-]\d\d:\d\d$", boundary);
+		Assert.Equal(DateTime.Parse(start), DateTimeOffset.Parse(boundary).LocalDateTime);
+	}
+
+	[Theory]
+	[InlineData("every 6 hours at 01:00", "01:00 07:00 13:00 19:00")]
+	[InlineData("every 5 hours", "00:00 05:00 10:00 15:00 20:00")]
+	[InlineData("every 2 hours at 20:00 for 8 hours", "20:00 22:00 00:00 02:00 04:00")]
+	[InlineData("every 24 hours at 03:00", "03:00")]
+	public void Triggers_LongInterval_HasADailyStartPerRun(string timing, string starts)
+	{
+		var triggers = Triggers(timing);
+		Assert.All(triggers, t => Assert.Equal("1", Value(t, "DaysInterval")));
+		Assert.All(triggers, t => Assert.Null(Value(t, "Interval")));
+		Assert.Equal(starts, string.Join(" ", triggers.Select(t => Value(t, "StartBoundary")![11..16])));
+	}
+
+	[Fact]
+	public void Triggers_ShortIntervalWithWindow_RepeatsEachDay()
+	{
+		var trigger = Assert.Single(Triggers("every 5 minutes at 01:00 for 8 hours"));
+		Assert.Equal("CalendarTrigger", trigger.Name.LocalName);
+		Assert.Equal("PT5M", Value(trigger, "Interval"));
+		Assert.Equal("PT8H", Value(trigger, "Duration"));
+		Assert.Equal("2025-01-01T01:00:00", Value(trigger, "StartBoundary"));
+	}
+
+	[Theory]
+	[InlineData("every 25 hours", false)]
+	[InlineData("every 1441 minutes for 48 hours", false)]
+	[InlineData("every 24 hours", true)]
+	public void Windows_RefusesMoreThan24Hours(string timing, bool accepted) =>
+		Assert.Equal(accepted, WindowsProblem(ParseTiming(timing.Split(' '))!) == null);
 }
